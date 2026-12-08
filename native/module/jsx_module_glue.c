@@ -228,6 +228,10 @@ int jsx_module_main(const JsxHostApi* api, int argc, char** argv)
     setenv("PS3RECOMP_VK_WINDOW", "1", 1);              /* present to the Android surface    */
     setenv("PS3RECOMP_VK_GUEST_PROGRAMS", "1", 1);      /* the title's own shaders (glslang) */
     setenv("PS3RECOMP_RSX_VULKAN", "1", 1);
+    /* ps3recomp's debug switch that routes un-lifted SPU thread groups to the interpreter: closed here so no
+     * environment can turn it on (the AOT-only dispatcher would stop the game anyway; see jsx_spu_aot_only.c). */
+    unsetenv("RD_SPU_INTERP");
+    unsetenv("RD_SPU_INTERP_ASYNC");
     if (api->gfx && api->gfx->pipeline_cache) jsx_setenv_path("PS3RECOMP_SPIRV_CACHE", api->cache_root, "/spirv");
     else unsetenv("PS3RECOMP_SPIRV_CACHE");
     if (api->eboot_path) setenv("PS3_EBOOT", api->eboot_path, 1);

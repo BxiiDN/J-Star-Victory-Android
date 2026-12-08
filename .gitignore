@@ -13,3 +13,17 @@ EBOOT.BIN
 *.sprx
 *.pkg
 *.iso
+# Android build (tools/build_apk.sh)
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/app/.cxx/
+/android/local.properties
+/android/signing.properties
+/android/signing/
+*.jks
+*.keystore
+# generated at build time from jsp-vs-ex's tools
+/android/app/src/main/assets/editions.json
+/android/app/src/main/assets/port_art/
+/out/

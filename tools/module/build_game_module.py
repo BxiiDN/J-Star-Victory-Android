@@ -12,12 +12,13 @@ The result is derived from the player's copy of a commercial game: it is for the
 shared or published. This repository and the APK contain none of it.
 
     python3 tools/module/build_game_module.py --eboot /path/EBOOT.elf [--disc /path/PS3_GAME/..] --out OUT_DIR
-                                              [--ndk DIR] [-j N] [--allow-unknown-eboot] [--check-only]
+                                              [--ndk DIR] [-j N] [--allow-unknown-eboot] [--check-only] [--no-eboot]
 
 Output (OUT_DIR):
     jsx-module-<TITLE_ID>.zip   import this in the launcher (Game module > Import)
         module.json             title, region, edition, EBOOT hashes, tool and patch versions, build date
         lib/arm64-v8a/libjsx_game_<TITLE_ID>.so
+        eboot/EBOOT.elf         the input EBOOT (the game reads it at run time); left out with --no-eboot
     work/                       lift, SPU jobs, CMake build and logs (can be deleted after a successful build)
 
 Exit codes: 0 built (or --check-only passed), 1 a check failed, 2 a build step failed.
@@ -226,6 +227,7 @@ def main():
     ap.add_argument("--build-jobs", type=int, default=0, help="parallel compiles (default: -j; about 1 GB RAM each)")
     ap.add_argument("--allow-unknown-eboot", action="store_true", help="build an EBOOT that is not a known 1.00 build (unsupported)")
     ap.add_argument("--check-only", action="store_true", help="run the checks and stop")
+    ap.add_argument("--no-eboot", action="store_true", help="do not put EBOOT.elf into the package (keep it in PS3_GAME/USRDIR instead)")
     a = ap.parse_args()
 
     out = pathlib.Path(a.out)
@@ -274,7 +276,7 @@ def main():
         "toolkit_patch_sha256": sha256(ROOT / "android/patches/toolkit/0001-android-arm64-port.patch"),
         "jsp_patch_sha256": sha256(ROOT / "android/patches/jsp/0001-android-arm64-port.patch"),
         "lift_sha256": tree_digest(work / "recompiled"), "spu_sha256": tree_digest(work / "spu"),
-        "abi": "arm64-v8a", "min_sdk": 29,
+        "abi": "arm64-v8a", "min_sdk": 29, "eboot_in_package": not a.no_eboot,
         "built_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "build_host": f"{platform.system()} {platform.machine()}",
         "private": "Derived from the player's own EBOOT. For the player's own device only: do not share or publish.",
@@ -299,6 +301,11 @@ def main():
     with zipfile.ZipFile(pkg, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("module.json", json.dumps(info, indent=1) + "\n")
         z.write(final, f"lib/arm64-v8a/{final.name}")
+        # The game reads its own decrypted EBOOT at run time (data segments, argv[1]). It travels with the module so
+        # the player does not have to put EBOOT.elf into the game folder; --no-eboot leaves it out (then the launcher
+        # uses PS3_GAME/USRDIR/EBOOT.elf from the game folder, checked against eboot_sha256).
+        if not a.no_eboot:
+            z.write(a.eboot, "eboot/EBOOT.elf")
     say(log, f"[package] {pkg} ({pkg.stat().st_size / 1e6:.1f} MB; module {info['so_bytes'] / 1e6:.1f} MB)")
     say(log, "Import it in the launcher: Game module > Import. Keep it private: it is made from your EBOOT.")
     return 0
