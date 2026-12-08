@@ -25,6 +25,39 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
+SPU_INC_RE = re.compile(r'#include\s+"(?:\.\./)+runtime/spu/([A-Za-z0-9_]+\.h)"')
+
+
+def make_standin_spu(work, tk):
+    """A stand-in SPU_DIR in the layout installer/tools/lift_jobs.py writes: one tiny SPU program of our own
+    (il $3,42 ; bi $0), wrapped, lifted with the toolkit's spu_lifter.py and registered by fingerprint in a
+    spu_workloads.c of the same shape. Proves the SPU path (lifted code, spu_dispatch_mt.c, workload registration)
+    compiles and links into the Android module. No game code."""
+    import struct
+    sys.path.insert(0, str(tk / "tools"))
+    from wrap_spu_elf import wrap
+    d = work / "standin_spu"
+    (d / "bin").mkdir(parents=True, exist_ok=True)
+    w = lambda v: struct.pack(">I", v)
+    code = w((0x081 << 23) | (42 << 7) | 3) + w(0x1A8 << 21) + w(0) * 2
+    (d / "bin/standin.elf").write_bytes(wrap(code, base=0, entry=0))
+    subprocess.run([sys.executable, "-I", str(tk / "tools/spu_lifter.py"), "--auto-functions", str(d / "bin/standin.elf"),
+                    "--base", "0x0", "--symbol-prefix", "jsx_standin_", "-o", str(d / "standin"),
+                    "--source-name", "spu_recomp.c", "--header-name", "spu_recomp.h"], check=True, capture_output=True)
+    for fn in ("spu_recomp.c", "spu_recomp.h"):
+        p = d / "standin" / fn
+        p.write_text(SPU_INC_RE.sub(r'#include "\1"', p.read_text()))
+    (d / "spu_workloads.c").write_text(
+        '/* STAND-IN for the link check only (same shape as lift_jobs.py output). */\n#include "spu_workload.h"\n'
+        "extern void spu_begin_image(int image_id);\nextern void jsx_standin_spu_func_00000000(spu_context*);\n"
+        "extern void jsx_standin_spu_recomp_register(void);\n"
+        "__attribute__((constructor)) static void standin_register(void)\n{\n"
+        "    spu_begin_image(1); jsx_standin_spu_recomp_register();\n"
+        '    spu_workload_register_img(0x0123456789ABCDEFULL, jsx_standin_spu_func_00000000, 1, "standin");\n'
+        "    spu_begin_image(0);\n}\n")
+    return d
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ndk", default=os.environ.get("ANDROID_NDK_HOME", "/opt/android-sdk/ndk/29.0.14206865"))
@@ -58,6 +91,7 @@ def main():
         + "".join(f'    {{ 0x{f[5:]}ULL, {f}, "{f}" }},\n' for f in funcs)
         + "    { 0, 0, 0 }\n};\n"
         + f"const uint64_t function_table_count = {len(funcs)};\n")
+    spu = make_standin_spu(work, tk)
     info = work / "module_info.json"
     info.write_text(json.dumps({"kind": "linkcheck", "playable": False, "title_id": "LINKCHECK",
                                 "region": a.region, "host_api": 1}) + "\n")
@@ -67,7 +101,7 @@ def main():
            f"-DCMAKE_TOOLCHAIN_FILE={a.ndk}/build/cmake/android.toolchain.cmake",
            "-DANDROID_ABI=arm64-v8a", "-DANDROID_PLATFORM=android-29", "-DANDROID_STL=c++_static",
            "-DCMAKE_BUILD_TYPE=Release",
-           f"-DPS3RECOMP_DIR={tk}", f"-DRECOMP_DIR={lift}", "-DPORT_ENABLE_SPU=OFF",
+           f"-DPS3RECOMP_DIR={tk}", f"-DRECOMP_DIR={lift}", "-DPORT_ENABLE_SPU=ON", f"-DSPU_DIR={spu}",
            "-DPS3RECOMP_RSX_VULKAN=ON", f"-DJSX_NATIVE_DIR={ROOT / 'native'}",
            "-DJSX_TITLE_ID=LINKCHECK", f"-DJSX_MODULE_INFO_FILE={info}", f"-DJSP_GAME_REGION={a.region}",
            f"-Dglslang_DIR={a.glslang}/lib/cmake/glslang", f"-DCMAKE_FIND_ROOT_PATH={a.glslang}",

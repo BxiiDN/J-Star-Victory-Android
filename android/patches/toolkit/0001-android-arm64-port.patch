@@ -433,10 +433,40 @@ index 5ac25f6..6089585 100644
  #if defined(__APPLE__)
  /* getcontext() points uc_mcontext at ucontext_t's own __mcontext_data member and writes uc_mcsize (816) bytes there.
 diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
-index 2594c6b..8f98325 100644
+index 2594c6b..97aa6a9 100644
 --- a/libs/video/rsx_draw_engine.c
 +++ b/libs/video/rsx_draw_engine.c
-@@ -1452,6 +1452,14 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+@@ -149,6 +149,10 @@ typedef struct {
+     u32 depth;                  /* slices of a 3D texture, else 1 */
+     u32 levels;                 /* SET_TEXTURE_FORMAT mipmap count it was built with */
+     int rewritten;              /* guest bytes rewritten by the engine itself */
++#if defined(__ANDROID__)
++    int lbl;                    /* a replaced menu label went in (rsx_vka_tex_bytes_patch) */
++    unsigned lblgen;            /* rsx_vka_label_generation() at that upload */
++#endif
+ 
+ } eng_texture;
+ 
+@@ -1390,11 +1394,18 @@ static int eng_staging_reserve(u32 bytes)
+  * the backend. Returns the backend handle, or 0. `into`, when nonzero, is an
+  * existing 2D texture of exactly this key to rewrite instead of creating one
+  * (rsx_draw_backend.texture_upload_ordered). */
++#if defined(__ANDROID__)
++static int s_eng_lbl_hit;   /* set by the last 2D upload: a replaced menu label went in */
++extern unsigned rsx_vka_label_generation(void);
++#endif
+ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+                               u32 levels, u32 pitch, int cube, u32 remap, u32 depth,
+                               u32 into)
+ {
+     rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
++#if defined(__ANDROID__)
++    s_eng_lbl_hit = 0;
++#endif
+     const u32 nlv = rsx_texture_mip_chain(fmt, w, h, levels, pitch, lv);
+     if (!nlv || !lv[0].tl.face_bytes) return 0;
+     /* A volume: every slice of every level decoded and uploaded on its own.
+@@ -1452,6 +1463,14 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
      const u32 span = eng_texture_span(fmt, w, h, levels, pitch, cube);
      const u8* src = eng_guest_linear(location, offset, span);
      if (!src) return 0;
@@ -451,6 +481,51 @@ index 2594c6b..8f98325 100644
  
      const u32 handle = into ? into
          : g.be->texture_create(g.be->user, eng_texfmt(lv[0].tl.fmt), w, h, nlv, faces, remap, fmt);
+@@ -1468,6 +1487,13 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+             rsx_texture_decode(g.tex_staging, tl->dst_row_bytes,
+                                face + lv[m].offset, lv[m].w, lv[m].h, tl,
+                                rsx_texture_argb_is_rgba());
++#if defined(__ANDROID__)
++            if (m == 0 && !cube) {   /* the EX logo and the replaced menu labels, as the D3D12 backend's upload */
++                extern int rsx_vka_tex_bytes_patch(const u8* src, u32 w, u32 h, int bc3_linear, u8* dst, u32 pitch);
++                s_eng_lbl_hit = rsx_vka_tex_bytes_patch(face, w, h, tl->fmt == RSX_TEXFMT_BC3 && !tl->swizzled,
++                                                        g.tex_staging, tl->dst_row_bytes);
++            }
++#endif
+             g.be->texture_upload(g.be->user, handle, f, m, lv[m].w, lv[m].h,
+                                  g.tex_staging, tl->dst_row_bytes, tl->rows);
+         }
+@@ -1541,6 +1567,10 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+             }
+             if (readable) e->sparse_hash = sparse;
+             e->last_hash_frame = g.frames;
++#if defined(__ANDROID__)
++            if (e->lbl && e->lblgen != rsx_vka_label_generation())
++                hash = ~e->content_hash;   /* the label switch changed; the guest bytes did not */
++#endif
+             if (readable && hash != e->content_hash) {
+                 /* In place when the backend orders the upload after the draws
+                  * that sampled the old bytes; a volume keeps create-and-swap,
+@@ -1556,6 +1586,9 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+                     e->levels = levels;
+                 }
+                 if (fresh) e->content_hash = hash;
++#if defined(__ANDROID__)
++                if (fresh) { e->lbl = s_eng_lbl_hit; e->lblgen = rsx_vka_label_generation(); }
++#endif
+             }
+         }
+         e->last_use_serial = ++g.texture_use_serial;
+@@ -1587,6 +1620,9 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+       e.sparse_hash = eng_texture_sparse_hash(location, offset, span, &readable); }
+     e.handle = eng_texture_upload(location, offset, fmt, w, h, levels, pitch,
+                                   cube, remap, depth, 0u);
++#if defined(__ANDROID__)
++    e.lbl = e.handle ? s_eng_lbl_hit : 0; e.lblgen = rsx_vka_label_generation();
++#endif
+     if (e.handle && evicted) g.be->texture_release(g.be->user, evicted);
+     if (e.handle || !evicted) g.textures[index] = e;
+     return e.handle;
 diff --git a/libs/video/rsx_vk_android.h b/libs/video/rsx_vk_android.h
 new file mode 100644
 index 0000000..8096c1d
@@ -952,10 +1027,10 @@ index 0000000..43472b1
 +}
 diff --git a/libs/video/rsx_vk_port_layer.inc b/libs/video/rsx_vk_port_layer.inc
 new file mode 100644
-index 0000000..cc24259
+index 0000000..d9203e5
 --- /dev/null
 +++ b/libs/video/rsx_vk_port_layer.inc
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,211 @@
 +/*
 + * rsx_vk_port_layer.inc -- the title port's own screen layer on the Android Vulkan
 + * backend (included by rsx_vk_android.inc).
@@ -970,14 +1045,21 @@ index 0000000..cc24259
 + *     (FPS counter, "KOs to win", ...), composed into the same layer;
 + *   - g_tex_patch_hook: called by the shared draw engine before a texture is decoded
 + *     (rsx_draw_engine.c), so the "Exit Game" label and the two-page menu's pictures work;
-+ *   - rsx_d3d12_request_close: "Exit Game" ends the session (pump returns -1).
++ *   - rsx_d3d12_request_close: "Exit Game" ends the session (pump returns -1);
++ *   - the EX title logo (patch 2013, jsp_ex_logo.h) and the replaced menu labels
++ *     (patches 2516/2518, jsp_menu_label.h: "Training", "Port Settings"): applied to the
++ *     BC3 blocks in the draw engine's staging buffer before upload, as the D3D12 backend
++ *     does in its mapped upload buffer (rsx_vka_tex_bytes_patch, called by
++ *     rsx_draw_engine.c); a label switch re-uploads the labels through
++ *     rsx_vka_label_generation().
 + *
 + * Present but NOT applied on Vulkan (the glue's switches for them have no effect, and
 + * the launcher greys those settings out): g_rsx_ui_scale (HUD size), g_rsx_aa_mode
 + * (in-frame AA of the D3D12 path; the Android FXAA is the final-pass one),
-+ * g_rsx_tint_rects, g_rsx_copy_rects, jsp_menu_label_set/panel (replaced menu labels).
++ * g_rsx_tint_rects, g_rsx_copy_rects.
 + */
 +#include "jsp_overlay.h"
++#include "jsp_menu_label.h"   /* includes jsp_ex_logo.h */
 +
 +const u32* (*g_rsx_stamp)(short* x, short* y, short* w, short* h, short* show_w, short* show_h) = NULL;
 +const u32* (*g_rsx_stamp2)(short* x, short* y, short* w, short* h, short* show_w, short* show_h) = NULL;
@@ -987,10 +1069,34 @@ index 0000000..cc24259
 +int   (*g_rsx_aa_mode)(u32 rt_off) = 0;
 +void  (*g_tex_patch_hook)(u32 off, u32 w, u32 h, u32 fmt) = 0;
 +
-+static volatile int s_vka_menu_label_mask, s_vka_menu_label_panel, s_vka_close_requested;
-+void jsp_menu_label_set(int mask) { s_vka_menu_label_mask = mask; }
-+void jsp_menu_label_panel(int panel_id) { s_vka_menu_label_panel = panel_id; }
++static volatile int s_vka_close_requested;
 +void rsx_d3d12_request_close(void) { s_vka_close_requested = 1; }
++
++/* Same semantics as the D3D12 backend's (patches 2516/2518). */
++void jsp_menu_label_set(int mask)
++{
++    (void)jml_enabled();
++    jml_mask = mask & 0xFF;
++    jml_recompute();
++}
++void jsp_menu_label_panel(int panel_id)
++{
++    (void)jml_enabled();
++    jml_panel = panel_id < 0 ? 0 : panel_id;
++    jml_recompute();
++}
++unsigned rsx_vka_label_generation(void) { return jml_generation(); }
++
++/* Called by rsx_draw_engine.c with level 0's guest bytes and the staging copy about to be uploaded (BC3 block rows,
++ * `pitch` bytes per block row). Returns 1 when a menu label was put in (the engine then re-uploads it when the label
++ * switch changes, guest bytes or not). */
++int rsx_vka_tex_bytes_patch(const u8* src, u32 w, u32 h, int bc3_linear, u8* dst, u32 pitch)
++{
++    if (!bc3_linear) return 0;
++    jex_apply(src, w, h, 1, dst, pitch);
++    jex_apply_small(src, w, h, 1, dst, pitch);
++    return jml_apply(src, w, h, dst, pitch);
++}
 +
 +static struct {
 +    vk_image   img;
