@@ -1,0 +1,9 @@
+[submodule "third_party/jsp-vs-ex"]
+	path = third_party/jsp-vs-ex
+	url = https://github.com/Tsamiuy/jsp-vs-ex.git
+[submodule "third_party/libadrenotools"]
+	path = third_party/libadrenotools
+	url = https://github.com/bylaws/libadrenotools.git
+[submodule "third_party/glslang"]
+	path = third_party/glslang
+	url = https://github.com/KhronosGroup/glslang.git

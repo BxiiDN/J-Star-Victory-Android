@@ -1,0 +1,248 @@
+diff --git a/jsp/CMakeLists.txt b/jsp/CMakeLists.txt
+index d036759..5641209 100644
+--- a/jsp/CMakeLists.txt
++++ b/jsp/CMakeLists.txt
+@@ -218,7 +218,7 @@ elseif(PORT_ENABLE_SPU)
+     endif()
+ endif()
+ 
+-add_executable(${PROJECT_NAME}
++set(JSP_TARGET_SOURCES
+     main.cpp
+     stubs.cpp
+     jsp_jobqueue.cpp   # cellSpursJq Port2 (after the v0.15 stubs.cpp)
+@@ -254,6 +254,46 @@ add_executable(${PROJECT_NAME}
+     ${RECOMP_SOURCES}
+     ${SPU_SOURCES}
+ )
++# J-Star Victory Android: the game is a shared library (libjsx_game_<title>.so) that the
++# APK's host process dlopens and enters through jsx_module_main (native/include/
++# jsx_host_api.h); main() becomes jsx_title_main. Elsewhere the executable, as before.
++if(ANDROID)
++    if(NOT JSX_NATIVE_DIR)
++        message(FATAL_ERROR "Android build: pass -DJSX_NATIVE_DIR=<repo>/native")
++    endif()
++    add_library(${PROJECT_NAME} SHARED ${JSP_TARGET_SOURCES}
++        "${JSX_NATIVE_DIR}/module/jsx_module_glue.c"
++        "${JSX_NATIVE_DIR}/module/jsx_module_info.c"
++        "${JSX_NATIVE_DIR}/compat/win/jsx_gdi.cpp")
++    set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME "jsx_game_${JSX_TITLE_ID}")
++    set_source_files_properties(main.cpp PROPERTIES COMPILE_DEFINITIONS "main=jsx_title_main")
++    # The glue's few Win32 names that win32_compat.h lacks, and its GDI text (jsx_gdi.h).
++    file(GLOB JSP_GLUE_CPP "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
++    set_property(SOURCE ${JSP_GLUE_CPP} "${JSX_NATIVE_DIR}/compat/win/jsx_gdi.cpp" APPEND PROPERTY
++        COMPILE_OPTIONS "-include;${JSX_NATIVE_DIR}/compat/win/jsx_win32_extra.h")
++    target_include_directories(${PROJECT_NAME} PRIVATE "${JSX_NATIVE_DIR}/compat/win" "${JSX_NATIVE_DIR}/include")
++    # The module's identity (title, region, hashes of the inputs, host API version):
++    # JSON written by tools/module/build_game_module.py, compiled in as a string.
++    if(NOT JSX_MODULE_INFO_FILE OR NOT JSX_TITLE_ID)
++        message(FATAL_ERROR "Android build: pass -DJSX_TITLE_ID= and -DJSX_MODULE_INFO_FILE=")
++    endif()
++    file(READ "${JSX_MODULE_INFO_FILE}" _jsx_info)
++    string(REPLACE "\\" "\\\\" _jsx_info "${_jsx_info}")
++    string(REPLACE "\"" "\\\"" _jsx_info "${_jsx_info}")
++    string(REPLACE "\n" "\\n" _jsx_info "${_jsx_info}")
++    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/jsx_module_info_gen.h" "#define JSX_MODULE_INFO_JSON \"${_jsx_info}\"\n")
++    target_compile_definitions(${PROJECT_NAME} PRIVATE JSX_TITLE_ID="${JSX_TITLE_ID}")
++    # Game files are opened read-only through the Storage Access Framework: open/fopen
++    # under the shadow tree are routed to the host (jsx_module_glue.c). FORTIFY's
++    # __open_2 is wrapped as well; the module exports only its two entry points.
++    target_link_options(${PROJECT_NAME} PRIVATE
++        "-Wl,--wrap=open,--wrap=open64,--wrap=openat,--wrap=__open_2,--wrap=fopen,--wrap=fopen64"
++        "-Wl,--no-undefined" "-Wl,-z,max-page-size=16384"
++        "-Wl,--version-script=${JSX_NATIVE_DIR}/module/jsx_module.map")
++    target_link_libraries(${PROJECT_NAME} PRIVATE log android)
++else()
++    add_executable(${PROJECT_NAME} ${JSP_TARGET_SOURCES})
++endif()
+ 
+ # This explicit canonical player target has no render60 implementation. It is a
+ # build capability, not an environment default. Replace this witness before
+@@ -425,7 +465,7 @@ endif()
+ # ---------------------------------------------------------------------------
+ # Install
+ # ---------------------------------------------------------------------------
+-install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION bin)
++install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION bin LIBRARY DESTINATION lib)
+ 
+ # ---------------------------------------------------------------------------
+ # The window launcher (macOS)
+diff --git a/jsp/feat_3v3.cpp b/jsp/feat_3v3.cpp
+index e598c12..2c41473 100644
+--- a/jsp/feat_3v3.cpp
++++ b/jsp/feat_3v3.cpp
+@@ -219,6 +219,7 @@ volatile uint32_t g_six_ai[8] = {};   /* SIX_PADS: the AI unit of each battle un
+  * JStarsRecomp.exe ("[sixwatch] +0x..."), to be named with llvm-symbolizer and the build-pdb symbols: that names
+  * the recompiled game function (func_XXXXXXXX) that reads the slot. */
+ uint32_t g_six_role_ea[2] = { 0, 0 };
++#if defined(_WIN32)   /* x86-64 debug registers and unwind tables: test probes of the Windows build only */
+ struct SixHit { uint64_t rip; unsigned n; uint64_t callers[8]; int ncallers; };
+ SixHit g_six_hits[64]; volatile int g_six_nhits = 0;
+ LONG CALLBACK six_veh(EXCEPTION_POINTERS* e)
+@@ -307,6 +308,7 @@ DWORD WINAPI six_stacks(LPVOID)
+             CONTEXT c = {}; c.ContextFlags = CONTEXT_FULL;
+             if (GetThreadContext(th, &c)) {
+                 std::printf("[sixstack] thread %lu:", te.th32ThreadID);
++#if defined(_WIN32)   /* x64 unwind tables: Windows only (Android: no frames printed) */
+                 for (int f = 0; f < 12 && c.Rip; f++) {
+                     const uint64_t rip = c.Rip;
+                     if (rip >= base && rip < base + 0x10000000ull) std::printf(" +0x%llX", (unsigned long long)(rip - base));
+@@ -317,6 +319,9 @@ DWORD WINAPI six_stacks(LPVOID)
+                     void* hd = nullptr; DWORD64 est = 0;
+                     RtlVirtualUnwind(UNW_FLAG_NHANDLER, img, c.Rip, fn, &c, &hd, &est, nullptr);
+                 }
++#else
++                (void)base;
++#endif
+                 std::printf("\n");
+             }
+             ResumeThread(th);
+@@ -380,6 +385,9 @@ void six_watch_tick(bool picking)
+         std::fflush(stdout);
+     }
+ }
++#else
++void six_watch_tick(bool picking) { (void)picking; }   /* SIX_WATCH / SIX_STACKS: Windows-only probes */
++#endif
+ 
+ LONG CALLBACK six_so_veh(EXCEPTION_POINTERS* e)
+ {
+diff --git a/jsp/jsp_game.cpp b/jsp/jsp_game.cpp
+index bdf057c..f12c8bc 100644
+--- a/jsp/jsp_game.cpp
++++ b/jsp/jsp_game.cpp
+@@ -2386,6 +2386,7 @@ volatile bool g_six_loading = false;   /* SIX_ICALL: from leaving the character
+  * JStarsRecomp.exe ("[sixwatch] +0x..."), to be named with llvm-symbolizer and the build-pdb symbols: that names
+  * the recompiled game function (func_XXXXXXXX) that reads the slot. */
+ uint32_t g_six_role_ea[2] = { 0, 0 };
++#if defined(_WIN32)   /* x86-64 debug registers and unwind tables: test probes of the Windows build only */
+ struct SixHit { uint64_t rip; unsigned n; uint64_t callers[8]; int ncallers; };
+ SixHit g_six_hits[64]; volatile int g_six_nhits = 0;
+ LONG CALLBACK six_veh(EXCEPTION_POINTERS* e)
+@@ -2547,6 +2548,9 @@ void six_watch_tick(bool picking)
+         std::fflush(stdout);
+     }
+ }
++#else
++void six_watch_tick(bool picking) { (void)picking; }   /* SIX_WATCH / SIX_STACKS: Windows-only probes */
++#endif
+ /* MODEL_DETAIL / OBJECT_DISTANCE ("Model detail" and "Object draw distance" in the launcher). Map objects placed by
+  * locators each own a LOD object (vtable 0x008843D0, 0x70 bytes, pointer at instance+0x80C) whose virtual select method
+  * func_003959C8 runs every frame with the object in r3: squared distance to the camera against +0x50 (LOD 0 up to,
+diff --git a/jsp/jsp_net_game.cpp b/jsp/jsp_net_game.cpp
+index 255e8bb..9e98f31 100644
+--- a/jsp/jsp_net_game.cpp
++++ b/jsp/jsp_net_game.cpp
+@@ -1121,6 +1121,9 @@ WpHit g_wp_ring[256]; std::atomic<uint32_t> g_wp_w{0}; uint32_t g_wp_r = 0;
+ // No formatting, lock or allocation here: a rollback writes the word while the other threads are frozen (one may hold the stdio lock); printed by task_watch_flush.
+ LONG CALLBACK task_watch_veh(EXCEPTION_POINTERS* ep)
+ {
++#if !defined(_WIN32)
++    (void)ep; return EXCEPTION_CONTINUE_SEARCH;   /* hardware watchpoints (DR0-7): Windows only */
++#else
+     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !(ep->ContextRecord->Dr6 & 0xF)) return EXCEPTION_CONTINUE_SEARCH;
+     const int which = (ep->ContextRecord->Dr6 & 1) ? 0 : (ep->ContextRecord->Dr6 & 2) ? 1 : (ep->ContextRecord->Dr6 & 4) ? 2 : 3;
+     ep->ContextRecord->Dr6 = 0;
+@@ -1136,6 +1139,7 @@ LONG CALLBACK task_watch_veh(EXCEPTION_POINTERS* ep)
+     WpHit& h = g_wp_ring[i & 255];
+     const uint64_t base = (uint64_t)GetModuleHandleA(nullptr);
+     h.tid = GetCurrentThreadId(); h.tick = g_wp_tick.load(); h.count = (uint32_t)which; h.nf = 0;
++#if defined(_WIN32)
+     CONTEXT cx = *ep->ContextRecord;   // walk the WRITER's stack (x64 unwind data), not the handler's
+     for (int f = 0; f < 24 && cx.Rip; f++) {
+         h.fr[h.nf++] = cx.Rip - base;
+@@ -1144,7 +1148,11 @@ LONG CALLBACK task_watch_veh(EXCEPTION_POINTERS* ep)
+         void* hd = nullptr; DWORD64 est = 0;
+         RtlVirtualUnwind(UNW_FLAG_NHANDLER, ib, cx.Rip, rf, &cx, &hd, &est, nullptr);
+     }
++#else
++    (void)base;
++#endif
+     return EXCEPTION_CONTINUE_EXECUTION;
++#endif
+ }
+ void task_watch_flush()   // boundary, main thread, nothing frozen
+ {
+@@ -1167,6 +1175,7 @@ DWORD WINAPI task_watch_arm(void*)
+         HANDLE h = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+         if (!h) continue;
+         if (SuspendThread(h) != (DWORD)-1) {
++#if defined(_WIN32)   /* x86 debug registers: Windows only (the watch arms nothing on Android) */
+             CONTEXT c = {}; c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+             if (GetThreadContext(h, &c)) {
+                 if (g_wp_addr[0]) {   // camera watch: DR0 = cam+0x10, DR1 = cam+0xF0, 8 bytes each, write
+@@ -1178,6 +1187,7 @@ DWORD WINAPI task_watch_arm(void*)
+                 }
+                 if (SetThreadContext(h, &c)) armed++;
+             }
++#endif
+             ResumeThread(h);
+         }
+         CloseHandle(h);
+@@ -1352,8 +1362,13 @@ void bench_iteration()
+ }
+ 
+ // The cancel / end-match key is F9 (Esc quits the game: patch 2500). Held for 1.5 s while a match runs; a press while waiting.
++#if defined(_WIN32)
+ bool window_focused() { DWORD pid = 0; GetWindowThreadProcessId(GetForegroundWindow(), &pid); return pid == GetCurrentProcessId(); }
+ bool cancel_key() { return window_focused() && (GetAsyncKeyState(VK_F9) & 0x8000) != 0; }
++#else
++bool window_focused() { return true; }   /* the game owns the whole screen */
++bool cancel_key() { return false; }      /* no keyboard: the match is left from the pause menu */
++#endif
+ void ui_and_cancel()
+ {
+     const Phase ph = g.phase;
+diff --git a/jsp/jsp_rollback.cpp b/jsp/jsp_rollback.cpp
+index eadedac..12f260f 100644
+--- a/jsp/jsp_rollback.cpp
++++ b/jsp/jsp_rollback.cpp
+@@ -29,7 +29,12 @@ extern "C" uint8_t* jsp_rollback_reserve_guest(size_t size)
+     if (!rollback_on()) return nullptr;
+     const char* ww = std::getenv("JSP_SNAPSHOT_WW");
+     if (!ww || !*ww || ww[0] == '0') return nullptr;
++#if defined(_WIN32)
+     uint8_t* base = (uint8_t*)VirtualAlloc(NULL, size, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE);
++#else
++    uint8_t* base = nullptr;   /* no write-watched reservations off Windows: the snapshot copies instead */
++    (void)size;
++#endif
+     jsp_vm_write_watch = base != nullptr;
+     std::fprintf(stderr, "[snap] guest reservation with MEM_WRITE_WATCH: %s (err %lu)\n", base ? "ok" : "REFUSED, plain reservation",
+                  base ? 0ul : (unsigned long)GetLastError());
+diff --git a/jsp/main.cpp b/jsp/main.cpp
+index f81fd8a..3102ebe 100644
+--- a/jsp/main.cpp
++++ b/jsp/main.cpp
+@@ -158,6 +158,19 @@ extern "C" int  rsx_metal_backend_pump_messages(void);
+ #  define rsx_backend_present rsx_metal_backend_present
+ #  define rsx_backend_pump    rsx_metal_backend_pump_messages
+ #  define RSX_BACKEND_NAME    "Metal"
++#elif defined(__ANDROID__)
++/* J-Star Victory Android: the toolkit's Vulkan backend on the launcher's
++ * ANativeWindow (libs/video/rsx_vk_android.inc), the driver the player chose. */
++extern "C" int  rsx_vulkan_backend_init(uint32_t w, uint32_t h, const char* title);
++extern "C" void rsx_vulkan_backend_present(void);
++extern "C" int  rsx_vulkan_backend_pump_messages(void);
++#  define rsx_backend_init    rsx_vulkan_backend_init
++#  define rsx_backend_present rsx_vulkan_backend_present
++#  define rsx_backend_pump    rsx_vulkan_backend_pump_messages
++#  define RSX_BACKEND_NAME    "Vulkan (Android)"
++/* main() is compiled as jsx_title_main (-Dmain=jsx_title_main) and entered from the
++ * module's C glue (native/module/jsx_module_glue.c): C linkage. */
++extern "C" int main(int argc, char** argv);
+ #else
+ extern "C" int  rsx_null_backend_init(uint32_t w, uint32_t h, const char* title);
+ extern "C" void rsx_null_backend_present(void);
+@@ -690,7 +703,11 @@ int main(int argc, char** argv)
+             while (n > 1 && (h[n-1] == '/' || h[n-1] == '\\')) n--;
+             snprintf(gd, sizeof gd, "%.*s_gamedata", (int)n, h);
+             snprintf(envbuf, sizeof envbuf, "PS3_GAMEDATA_ROOT=%s", gd);
++#ifdef _WIN32
+             _putenv(envbuf);
++#else
++            putenv(envbuf);
++#endif
+             printf("[jsp] PS3_GAMEDATA_ROOT defaulted to %s\n", gd);
+         }
+         const char* fl = getenv("PS3_DEV_FLASH");

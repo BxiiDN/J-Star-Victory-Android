@@ -1,0 +1,15 @@
+# Generated trees and outputs (tools/prepare_sources.py, builds, Gradle)
+/build/
+/app/build/
+/.gradle/
+/local.properties
+*.apk
+*.aab
+__pycache__/
+# Never commit game data or anything derived from it
+*.elf
+*.self
+EBOOT.BIN
+*.sprx
+*.pkg
+*.iso

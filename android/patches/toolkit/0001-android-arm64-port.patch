@@ -1,0 +1,1762 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 24c0fd6..5e71eae 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -51,7 +51,7 @@ option(PS3RECOMP_RSX_VULKAN "Build the Vulkan RSX backend (Linux)" OFF)
+ list(FILTER HLE_SOURCES EXCLUDE REGEX "rsx_vulkan_backend\\.c$")
+ if(PS3RECOMP_RSX_VULKAN)
+     if(WIN32 OR APPLE)
+-        message(FATAL_ERROR "PS3RECOMP_RSX_VULKAN is Linux-only for now")
++        message(FATAL_ERROR "PS3RECOMP_RSX_VULKAN is Linux/Android-only for now")
+     endif()
+     find_path(PS3RECOMP_VULKAN_INCLUDE_DIR vulkan/vulkan.h)
+     if(NOT PS3RECOMP_VULKAN_INCLUDE_DIR)
+@@ -106,6 +106,23 @@ file(GLOB_RECURSE RUNTIME_SOURCES
+ #    its own target; see templates/project/CMakeLists.txt.
+ list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "/tests/|/runtime/ppu/|/runtime/host/|/spu_dispatch_mt\.c$")
+ 
++# Android (J-Star Victory Android): the runtime is linked into the game module, a
++# shared library loaded by the APK's host. No SPU interpreter is built: spu_interp.c
++# is replaced by jsx_spu_aot_only.c, which runs the statically lifted function for a
++# PC or stops with a report (PS3RECOMP_NO_SPU_INTERP). The host API, the AArch64
++# ucontext for cellFiber and the present shaders come from JSX_NATIVE_DIR.
++if(ANDROID)
++    if(NOT JSX_NATIVE_DIR)
++        message(FATAL_ERROR "Android build: pass -DJSX_NATIVE_DIR=<repo>/native")
++    endif()
++    list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "/spu/spu_interp\.c$")
++    enable_language(ASM)
++    list(APPEND RUNTIME_SOURCES
++        "${JSX_NATIVE_DIR}/module/jsx_spu_aot_only.c"
++        "${JSX_NATIVE_DIR}/compat/android/jsx_ucontext.c"
++        "${JSX_NATIVE_DIR}/compat/android/jsx_ucontext_aarch64.S")
++endif()
++
+ # ---------------------------------------------------------------------------
+ # Static library
+ # ---------------------------------------------------------------------------
+@@ -117,6 +134,15 @@ add_library(ps3recomp_runtime STATIC
+ target_include_directories(ps3recomp_runtime PUBLIC
+     "${CMAKE_CURRENT_SOURCE_DIR}/include"
+ )
++if(ANDROID)
++    target_include_directories(ps3recomp_runtime PUBLIC
++        "${JSX_NATIVE_DIR}/include" "${JSX_NATIVE_DIR}/compat/android")
++    target_include_directories(ps3recomp_runtime PRIVATE "${JSX_NATIVE_DIR}/shaders")
++    target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_NO_SPU_INTERP=1)
++    # Plain open()/fopen(): the module routes them to the Storage Access Framework with
++    # --wrap (jsx_module_glue.c), which FORTIFY's __open_2/__openat_2 would bypass.
++    target_compile_options(ps3recomp_runtime PUBLIC -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
++endif()
+ 
+ # HLE modules include their own headers
+ target_include_directories(ps3recomp_runtime PRIVATE
+@@ -144,6 +170,10 @@ if(WIN32)
+         setupapi    # 6503: cellPad DualSense (HID device list)
+         hid         # 6503: cellPad DualSense (HID reports)
+     )
++elseif(ANDROID)
++    # cellPad reads the host's input bridge and cellAudio plays through AAudio; no SDL2.
++    find_package(Threads REQUIRED)
++    target_link_libraries(ps3recomp_runtime PUBLIC Threads::Threads log aaudio android)
+ else()
+     # cellPad and cellAudio select their SDL2 backends unconditionally off
+     # Windows (see PAD_BACKEND_SDL2 / AUDIO_BACKEND_SDL2), so SDL2 is required
+diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
+index 1efd95a..3248a4e 100644
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -38,7 +38,12 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
+  * Backend selection
+  * -----------------------------------------------------------------------*/
+ 
+-#if defined(PS3RECOMP_AUDIO_USE_SDL2)
++#if defined(__ANDROID__)
++  /* Android: AAudio (libaaudio, API 26+), low-latency shared stream, float stereo 48 kHz. */
++  #define AUDIO_BACKEND_SDL2    0
++  #define AUDIO_BACKEND_WASAPI  0
++  #define AUDIO_BACKEND_AAUDIO  1
++#elif defined(PS3RECOMP_AUDIO_USE_SDL2)
+   #define AUDIO_BACKEND_SDL2    1
+   #define AUDIO_BACKEND_WASAPI  0
+ #elif defined(_WIN32)
+@@ -85,9 +90,16 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
+   #define IID_IAudioRenderClient   ps3r_IID_IAudioRenderClient
+ #endif
+ 
++#ifndef AUDIO_BACKEND_AAUDIO
++  #define AUDIO_BACKEND_AAUDIO 0
++#endif
+ #if AUDIO_BACKEND_SDL2
+   #include <SDL2/SDL.h>
+ #endif
++#if AUDIO_BACKEND_AAUDIO
++  #include <aaudio/AAudio.h>
++  #include <android/log.h>
++#endif
+ 
+ /* Portable threading */
+ #ifdef _WIN32
+@@ -234,6 +246,134 @@ static u32 audio_backend_queued_samples(void)
+ 
+ #endif /* AUDIO_BACKEND_SDL2 */
+ 
++#if AUDIO_BACKEND_AAUDIO
++/* A single-producer (the mix thread) single-consumer (AAudio's callback) ring of
++ * interleaved stereo float frames. The mix thread is paced by the room in it, i.e. by
++ * the device clock, so latency stays at AUDIO_RING_TARGET blocks and never grows. */
++#define AUDIO_RING_FRAMES  (CELL_AUDIO_BLOCK_SAMPLES * 16)
++#define AUDIO_RING_TARGET  3          /* blocks kept ahead of the device (16 ms)  */
++static float           s_ring[AUDIO_RING_FRAMES * 2];
++static volatile u64    s_ring_w, s_ring_r;   /* frame counters, monotonic        */
++static AAudioStream*   s_aa_stream;
++static volatile int    s_aa_lost;            /* device change: reopen from the mix thread */
++static unsigned long long g_audio_underruns;
++
++static aaudio_data_callback_result_t audio_aa_data(AAudioStream* st, void* ud, void* data, int32_t frames)
++{
++    (void)st; (void)ud;
++    float* out = (float*)data;
++    u64 r = __atomic_load_n(&s_ring_r, __ATOMIC_RELAXED);
++    const u64 w = __atomic_load_n(&s_ring_w, __ATOMIC_ACQUIRE);
++    int32_t have = (int32_t)(w - r);
++    int32_t n = have < frames ? have : frames;
++    for (int32_t i = 0; i < n; i++) {
++        const u64 k = (r + (u64)i) % AUDIO_RING_FRAMES;
++        out[2 * i] = s_ring[2 * k]; out[2 * i + 1] = s_ring[2 * k + 1];
++    }
++    if (n < frames) {
++        memset(out + 2 * n, 0, (size_t)(frames - n) * 2 * sizeof(float));
++        if (have >= 0) g_audio_underruns++;
++    }
++    __atomic_store_n(&s_ring_r, r + (u64)n, __ATOMIC_RELEASE);
++    return AAUDIO_CALLBACK_RESULT_CONTINUE;
++}
++
++static void audio_aa_error(AAudioStream* st, void* ud, aaudio_result_t err)
++{
++    (void)st; (void)ud;
++    __android_log_print(ANDROID_LOG_WARN, "jsx-audio", "AAudio stream error %d (%s): reopening",
++                        (int)err, AAudio_convertResultToText(err));
++    s_aa_lost = 1;
++}
++
++static int audio_aa_open(void)
++{
++    AAudioStreamBuilder* b = NULL;
++    if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) return -1;
++    AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
++    AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
++    AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
++    AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_FLOAT);
++    AAudioStreamBuilder_setChannelCount(b, 2);
++    AAudioStreamBuilder_setSampleRate(b, CELL_AUDIO_SAMPLE_RATE);
++    AAudioStreamBuilder_setDataCallback(b, audio_aa_data, NULL);
++    AAudioStreamBuilder_setErrorCallback(b, audio_aa_error, NULL);
++    aaudio_result_t r = AAudioStreamBuilder_openStream(b, &s_aa_stream);
++    AAudioStreamBuilder_delete(b);
++    if (r != AAUDIO_OK) {
++        printf("[cellAudio] AAudio open failed: %s\n", AAudio_convertResultToText(r));
++        s_aa_stream = NULL;
++        return -1;
++    }
++    if (AAudioStream_getSampleRate(s_aa_stream) != CELL_AUDIO_SAMPLE_RATE)
++        printf("[cellAudio] AAudio runs at %d Hz; the framework resamples\n",
++               (int)AAudioStream_getSampleRate(s_aa_stream));
++    AAudioStream_setBufferSizeInFrames(s_aa_stream, AAudioStream_getFramesPerBurst(s_aa_stream) * 2);
++    r = AAudioStream_requestStart(s_aa_stream);
++    if (r != AAUDIO_OK) {
++        printf("[cellAudio] AAudio start failed: %s\n", AAudio_convertResultToText(r));
++        AAudioStream_close(s_aa_stream); s_aa_stream = NULL;
++        return -1;
++    }
++    printf("[cellAudio] AAudio stream open: burst %d frames, %d Hz\n",
++           (int)AAudioStream_getFramesPerBurst(s_aa_stream), (int)AAudioStream_getSampleRate(s_aa_stream));
++    return 0;
++}
++
++static void audio_aa_close(void)
++{
++    if (s_aa_stream) {
++        AAudioStream_requestStop(s_aa_stream);
++        AAudioStream_close(s_aa_stream);
++        s_aa_stream = NULL;
++    }
++}
++
++static int audio_backend_init(void)
++{
++    s_ring_w = s_ring_r = 0;
++    s_aa_lost = 0;
++    return audio_aa_open();
++}
++
++static void audio_backend_shutdown(void) { audio_aa_close(); }
++
++static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
++{
++    if (s_aa_lost) {                       /* headphones plugged/unplugged, BT route change */
++        s_aa_lost = 0;
++        audio_aa_close();
++        __atomic_store_n(&s_ring_r, __atomic_load_n(&s_ring_w, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
++        audio_aa_open();
++    }
++    u64 w = __atomic_load_n(&s_ring_w, __ATOMIC_RELAXED);
++    const u64 r = __atomic_load_n(&s_ring_r, __ATOMIC_ACQUIRE);
++    for (u32 i = 0; i < num_samples; i++) {
++        if (w - r >= AUDIO_RING_FRAMES) { g_audio_dropped += num_samples - i; break; }
++        const u64 k = w % AUDIO_RING_FRAMES;
++        float l = stereo_samples[2 * i], rr = stereo_samples[2 * i + 1];
++        s_ring[2 * k] = l; s_ring[2 * k + 1] = rr;
++        w++;
++    }
++    __atomic_store_n(&s_ring_w, w, __ATOMIC_RELEASE);
++}
++
++/* Frames still waiting for the device. With no stream (no audio device), report the
++ * ring as drained on wall-clock time so the guest's audio clock keeps running. */
++static u32 audio_backend_queued_samples(void)
++{
++    if (!s_aa_stream) {
++        static struct timespec t0; struct timespec now;
++        clock_gettime(CLOCK_MONOTONIC, &now);
++        if (!t0.tv_sec) t0 = now;
++        const double el = (now.tv_sec - t0.tv_sec) + (now.tv_nsec - t0.tv_nsec) / 1e9;
++        const u64 due = (u64)(el * CELL_AUDIO_SAMPLE_RATE);
++        if (due > s_ring_r) s_ring_r = due < s_ring_w ? due : s_ring_w;
++    }
++    return (u32)(__atomic_load_n(&s_ring_w, __ATOMIC_ACQUIRE) - __atomic_load_n(&s_ring_r, __ATOMIC_ACQUIRE));
++}
++#endif /* AUDIO_BACKEND_AAUDIO */
++
+ #if AUDIO_BACKEND_WASAPI
+ 
+ typedef struct {
+@@ -946,12 +1086,20 @@ static void* audio_mix_thread_func(void* arg)
+               if (++blocks % 188 == 0) { fprintf(stderr, "[audio-peak] %lu s: peak %.4f\n", blocks / 188, peak); peak = 0.0f; }
+           } }
+ 
++#if AUDIO_BACKEND_AAUDIO
++        /* Device-clock pacing: mix the next block only once fewer than
++         * AUDIO_RING_TARGET blocks are waiting. */
++        while (s_mix_thread_running &&
++               audio_backend_queued_samples() >= CELL_AUDIO_BLOCK_SAMPLES * AUDIO_RING_TARGET)
++            usleep(1000);
++#else
+         u32 queued = audio_backend_queued_samples();
+         if (queued > CELL_AUDIO_BLOCK_SAMPLES * 4) {
+             usleep(5000);
+         } else {
+             usleep(2000);
+         }
++#endif
+     }
+ 
+     printf("[cellAudio] Mixing thread stopped\n");
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index 1ee4cd6..969eb08 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -41,7 +41,12 @@ static double pad_clock(unsigned long long t0_ms)
+  * Backend selection
+  * -----------------------------------------------------------------------*/
+ 
+-#if defined(PS3RECOMP_PAD_USE_SDL2)
++#if defined(__ANDROID__)
++  /* Android: the host (touch overlay + controllers, jsx_host_api.h) is the device. */
++  #define PAD_BACKEND_SDL2  0
++  #define PAD_BACKEND_XINPUT 0
++  #define PAD_BACKEND_ANDROID 1
++#elif defined(PS3RECOMP_PAD_USE_SDL2)
+   #define PAD_BACKEND_SDL2  1
+   #define PAD_BACKEND_XINPUT 0
+ #elif defined(_WIN32)
+@@ -69,9 +74,15 @@ static double pad_clock(unsigned long long t0_ms)
+   #pragma comment(lib, "hid.lib")
+ #endif
+ 
++#ifndef PAD_BACKEND_ANDROID
++  #define PAD_BACKEND_ANDROID 0
++#endif
+ #if PAD_BACKEND_SDL2
+   #include <SDL2/SDL.h>
+ #endif
++#if PAD_BACKEND_ANDROID
++  #include "jsx_host_api.h"
++#endif
+ 
+ /* ---------------------------------------------------------------------------
+  * Internal state
+@@ -327,6 +338,25 @@ static int pad_key_down(int key)
+ #define PADKEY_2 19
+ #define PADKEY_RETURN 36
+ #define PADKEY_TAB 48
++#elif PAD_BACKEND_ANDROID
++/* Android: keyboards arrive through the host as controller buttons; the PC keyboard
++ * mapping of the other backends has nothing to read. */
++static int pad_host_window_focused(void) { return 0; }
++static int pad_key_down(int key) { (void)key; return 0; }
++#define PADKEY_UP 0
++#define PADKEY_DOWN 0
++#define PADKEY_LEFT 0
++#define PADKEY_RIGHT 0
++#define PADKEY_Z 0
++#define PADKEY_X 0
++#define PADKEY_A 0
++#define PADKEY_S 0
++#define PADKEY_Q 0
++#define PADKEY_W 0
++#define PADKEY_1 0
++#define PADKEY_2 0
++#define PADKEY_RETURN 0
++#define PADKEY_TAB 0
+ #elif PAD_BACKEND_SDL2
+ /* Everywhere else the keyboard is SDL's: scancodes are physical keys, like the macOS codes above. The state is kept
+  * current by whoever pumps SDL's events (the window of the RSX backend); without a video subsystem nothing is ever
+@@ -574,6 +604,18 @@ static int pad_poll_keyboard_to(PadHostState* hs, int port)
+     return 1;
+ }
+ #else
++#if PAD_BACKEND_ANDROID
++/* The title-port hooks exist on Android too (the glue installs them); there is no
++ * keyboard or mouse in the game process, so only the touch layer could use the menu
++ * layout, and the arrows/mouse hooks are never consulted. */
++int (*g_pad_arrows_dpad)(void) = 0;
++int (*g_pad_mouse_look)(void) = 0;
++int (*g_pad_mouse_menus)(void) = 0;
++int (*g_pad_menu_layout)(int* cursor, const short (**rects)[4], int* count) = 0;
++int (*g_pad_menu_jump)(int index, int from) = 0;
++volatile int g_pad_cursor_hidden = 0;
++volatile long g_pad_wheel = 0;
++#endif
+ static void pad_poll_keyboard(void)
+ {
+     static int off = -1;
+@@ -1230,6 +1272,43 @@ static void pad_shutdown_backend(void)
+ 
+ #endif /* PAD_BACKEND_SDL2 */
+ 
++#if PAD_BACKEND_ANDROID
++/* ---------------------------------------------------------------------------
++ * Android backend: the host merges the touch overlay and physical controllers
++ * (USB/Bluetooth, switching automatically) into one JsxPadState per port.
++ * -----------------------------------------------------------------------*/
++static void pad_init_backend(void) {}
++static void pad_shutdown_backend(void) {}
++
++static u8 pad_android_press(u32 btns, u32 bit) { return (btns & bit) ? 255 : 0; }
++
++static void pad_poll_android(void)
++{
++    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
++        JsxPadState ps; memset(&ps, 0, sizeof ps); ps.size = sizeof ps;
++        if (g_jsx_host && g_jsx_host->pad_read) g_jsx_host->pad_read((uint32_t)i, &ps);
++        if (!ps.connected) { pad_host_release(&s_host_state[i]); continue; }
++        const u32 b = ps.buttons & 0xFFFFu;
++        s_host_state[i].connected = 1;
++        s_host_state[i].buttons   = (u16)b;
++        s_host_state[i].analog_lx = ps.lx; s_host_state[i].analog_ly = ps.ly;
++        s_host_state[i].analog_rx = ps.rx; s_host_state[i].analog_ry = ps.ry;
++        s_host_state[i].trigger_l2 = ps.l2 ? ps.l2 : pad_android_press(b, CELL_PAD_CTRL_L2);
++        s_host_state[i].trigger_r2 = ps.r2 ? ps.r2 : pad_android_press(b, CELL_PAD_CTRL_R2);
++        s_host_state[i].press_up       = pad_android_press(b, CELL_PAD_CTRL_UP);
++        s_host_state[i].press_down     = pad_android_press(b, CELL_PAD_CTRL_DOWN);
++        s_host_state[i].press_left     = pad_android_press(b, CELL_PAD_CTRL_LEFT);
++        s_host_state[i].press_right    = pad_android_press(b, CELL_PAD_CTRL_RIGHT);
++        s_host_state[i].press_triangle = pad_android_press(b, CELL_PAD_CTRL_TRIANGLE);
++        s_host_state[i].press_circle   = pad_android_press(b, CELL_PAD_CTRL_CIRCLE);
++        s_host_state[i].press_cross    = pad_android_press(b, CELL_PAD_CTRL_CROSS);
++        s_host_state[i].press_square   = pad_android_press(b, CELL_PAD_CTRL_SQUARE);
++        s_host_state[i].press_l1       = pad_android_press(b, CELL_PAD_CTRL_L1);
++        s_host_state[i].press_r1       = pad_android_press(b, CELL_PAD_CTRL_R1);
++    }
++}
++#endif /* PAD_BACKEND_ANDROID */
++
+ /* ---------------------------------------------------------------------------
+  * Poll dispatcher
+  * -----------------------------------------------------------------------*/
+@@ -1446,6 +1525,9 @@ static void pad_poll_backend(void)
+ #else
+ #if PAD_BACKEND_SDL2
+     pad_poll_sdl2();
++#endif
++#if PAD_BACKEND_ANDROID
++    pad_poll_android();
+ #endif
+     if (!s_host_state[0].connected) pad_poll_keyboard();
+ #endif
+@@ -2286,6 +2368,10 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
+     pad_sdl_rumble_send((int)port_no);
+     pad_unlock();
+ #endif
++#if PAD_BACKEND_ANDROID
++    if (g_jsx_host && g_jsx_host->pad_rumble)
++        g_jsx_host->pad_rumble(port_no, (uint8_t)(lo >> 8), (uint8_t)(hi >> 8));
++#endif
+ 
+     return CELL_OK;
+ }
+diff --git a/libs/misc/cellOskDialog.c b/libs/misc/cellOskDialog.c
+index 109c92f..eef122f 100644
+--- a/libs/misc/cellOskDialog.c
++++ b/libs/misc/cellOskDialog.c
+@@ -244,6 +244,14 @@ int cellOskDialog_confirm_open(const wchar_t* prompt) { (void)prompt; return 0;
+ int cellOskDialog_choice_open(const wchar_t* prompt, const wchar_t* left, const wchar_t* right)
+ { (void)prompt; (void)left; (void)right; return 0; }
+ int cellOskDialog_confirm_poll(void) { return -1; }
++/* The in-game panel's feed (drawn and fed by the D3D12 backend on Windows): nothing to
++ * draw or type into off Windows, where the dialog answers at once (osk_mode 0). */
++unsigned cellOskDialog_overlay_gen(void) { return 0; }
++void cellOskDialog_overlay_get(wchar_t* prompt, int pmax, wchar_t* text, int tmax)
++{ if (prompt && pmax > 0) prompt[0] = 0; if (text && tmax > 0) text[0] = 0; }
++void cellOskDialog_overlay_char(unsigned ch) { (void)ch; }
++int cellOskDialog_overlay_key(unsigned vk) { (void)vk; return 0; }
++const wchar_t* cellOskDialog_choice_label(int b) { (void)b; return L""; }
+ #endif
+ 
+ #ifdef _WIN32
+diff --git a/libs/spurs/cellFiber.c b/libs/spurs/cellFiber.c
+index 5ac25f6..6089585 100644
+--- a/libs/spurs/cellFiber.c
++++ b/libs/spurs/cellFiber.c
+@@ -30,7 +30,11 @@
+ #include <windows.h>
+ #else
+ #include <pthread.h>
++#if defined(__ANDROID__)
++#include "jsx_ucontext.h"   /* bionic has no getcontext/swapcontext: arm64 switch of our own */
++#else
+ #include <ucontext.h>
++#endif
+ 
+ #if defined(__APPLE__)
+ /* getcontext() points uc_mcontext at ucontext_t's own __mcontext_data member and writes uc_mcsize (816) bytes there.
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 2594c6b..8f98325 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -1452,6 +1452,14 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+     const u32 span = eng_texture_span(fmt, w, h, levels, pitch, cube);
+     const u8* src = eng_guest_linear(location, offset, span);
+     if (!src) return 0;
++#if defined(__ANDROID__)
++    {   /* The title port's texture patch (J-Stars: the "Exit Game" label), as the D3D12 backend calls it
++         * before every upload: guest effective address, size and format. */
++        extern void (*g_tex_patch_hook)(u32 off, u32 w, u32 h, u32 fmt);
++        extern uint8_t* vm_base;
++        if (g_tex_patch_hook && vm_base && src >= vm_base) g_tex_patch_hook((u32)(src - vm_base), w, h, fmt);
++    }
++#endif
+ 
+     const u32 handle = into ? into
+         : g.be->texture_create(g.be->user, eng_texfmt(lv[0].tl.fmt), w, h, nlv, faces, remap, fmt);
+diff --git a/libs/video/rsx_vk_android.h b/libs/video/rsx_vk_android.h
+new file mode 100644
+index 0000000..8096c1d
+--- /dev/null
++++ b/libs/video/rsx_vk_android.h
+@@ -0,0 +1,56 @@
++/*
++ * rsx_vk_android.h -- Android parts of the Vulkan RSX backend that must be visible
++ * before the backend's own state (included at the top of rsx_vulkan_backend.c when
++ * __ANDROID__). The window, swapchain, frame limiter, FXAA and BC fallback live in
++ * rsx_vk_android.inc, included further down where the backend's state is defined.
++ *
++ * Part of the J-Stars Victory VS Android port (android patch series on ps3recomp).
++ */
++#ifndef RSX_VK_ANDROID_H
++#define RSX_VK_ANDROID_H
++
++#include <android/native_window.h>
++#include <time.h>
++#define VK_USE_PLATFORM_ANDROID_KHR 1
++#include <vulkan/vulkan.h>
++#include <vulkan/vulkan_android.h>
++
++#include "jsx_host_api.h"
++
++static inline uint64_t vka_now_ns(void)
++{
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
++}
++
++static inline const JsxGraphicsSettings* vka_gfx(void)
++{
++    return (g_jsx_host && g_jsx_host->gfx) ? g_jsx_host->gfx : NULL;
++}
++
++/* Set at device creation: samplerAnisotropy enabled and the device's limit. */
++static int   s_vka_aniso_ok;
++static float s_vka_aniso_max = 1.0f;
++
++/* Texture filtering settings applied to every guest sampler the backend creates.
++ * Anisotropy only applies to minification with mipmaps (how the hardware uses it);
++ * "force linear" overrides the guest's point filters (sharper look is the default). */
++static inline void vka_sampler_tune(VkSamplerCreateInfo* sci)
++{
++    const JsxGraphicsSettings* g = vka_gfx();
++    if (!g) return;
++    if (g->force_linear) {
++        sci->magFilter = VK_FILTER_LINEAR;
++        sci->minFilter = VK_FILTER_LINEAR;
++        sci->mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
++    }
++    if (s_vka_aniso_ok && g->anisotropy > 1 && sci->maxLod > 0.0f) {
++        float a = (float)g->anisotropy;
++        if (a > s_vka_aniso_max) a = s_vka_aniso_max;
++        sci->anisotropyEnable = VK_TRUE;
++        sci->maxAnisotropy = a;
++    }
++}
++
++#endif /* RSX_VK_ANDROID_H */
+diff --git a/libs/video/rsx_vk_android.inc b/libs/video/rsx_vk_android.inc
+new file mode 100644
+index 0000000..43472b1
+--- /dev/null
++++ b/libs/video/rsx_vk_android.inc
+@@ -0,0 +1,431 @@
++/*
++ * rsx_vk_android.inc -- Android window, presentation and settings for the Vulkan RSX
++ * backend. Included by rsx_vulkan_backend.c (only when __ANDROID__), after the
++ * swapchain helpers and before vk_present_window.
++ *
++ *   - the ANativeWindow comes from the host (jsx_host_api.h); when the activity goes to
++ *     the background the surface is destroyed and a new one comes back later, so the
++ *     VkSurfaceKHR and the swapchain are rebuilt on the next present;
++ *   - present mode from the VSync setting (FIFO, else MAILBOX, else IMMEDIATE);
++ *   - an FPS limit that DROPS presents above the limit: the game's simulation runs on
++ *     the vblank clock of the frame thread and is never slowed by the limit;
++ *   - optional frame pacing: presents spaced on the limit's period (bounded wait, so
++ *     the vblank clock never falls behind by more than a few milliseconds);
++ *   - FXAA on the final image (a full-screen pass into the swapchain image), letterboxed
++ *     to the game's aspect ratio -- a 16:9 frame is never stretched onto the 16:10 panel;
++ *   - BC1/BC2/BC3 (DXT) decoded to RGBA8 on the CPU when the driver has no BC support
++ *     (Qualcomm's own Adreno driver): texture data conversion, not instruction emulation;
++ *   - a persistent VkPipelineCache.
++ */
++#include "rsx_vk_android_spv.h"
++#include "rsx_vk_port_layer.inc"   /* the port's own layer: jsp_overlay pages and stamps */
++
++/* ---- window and surface ------------------------------------------------------------ */
++static int vka_window_acquire(void)
++{
++    if (!g_jsx_host || !g_jsx_host->acquire_window) return -1;
++    uint32_t w = 0, h = 0, gen = 0;
++    void* win = g_jsx_host->acquire_window(&w, &h, &gen);
++    if (!win) return -1;
++    s_vk.window = win;
++    s_vk.win_gen = gen;
++    VK_LOG("android window %ux%u (generation %u)\n", w, h, gen);
++    return 0;
++}
++
++static void vka_window_release(void)
++{
++    if (s_vk.window && g_jsx_host && g_jsx_host->release_window) g_jsx_host->release_window(s_vk.window);
++    s_vk.window = NULL;
++}
++
++static int vka_surface_create(void)
++{
++    PFN_vkCreateAndroidSurfaceKHR create =
++        (PFN_vkCreateAndroidSurfaceKHR)pvkGetInstanceProcAddr(s_vk.instance, "vkCreateAndroidSurfaceKHR");
++    if (!create) { VK_LOG("driver has no vkCreateAndroidSurfaceKHR\n"); return -1; }
++    VkAndroidSurfaceCreateInfoKHR ci = { .sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
++                                         .window = (struct ANativeWindow*)s_vk.window };
++    VkResult r = create(s_vk.instance, &ci, NULL, &s_vk.surface);
++    if (r != VK_SUCCESS) { VK_LOG("vkCreateAndroidSurfaceKHR failed (VkResult %d)\n", (int)r); return -1; }
++    return 0;
++}
++
++static VkPresentModeKHR vka_present_mode(void)
++{
++    const JsxGraphicsSettings* g = vka_gfx();
++    if (!g || g->vsync) return VK_PRESENT_MODE_FIFO_KHR;
++    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR q = (PFN_vkGetPhysicalDeviceSurfacePresentModesKHR)
++        pvkGetInstanceProcAddr(s_vk.instance, "vkGetPhysicalDeviceSurfacePresentModesKHR");
++    if (!q) return VK_PRESENT_MODE_FIFO_KHR;
++    u32 n = 0; VkPresentModeKHR m[16];
++    if (q(s_vk.phys, s_vk.surface, &n, NULL) != VK_SUCCESS || n == 0) return VK_PRESENT_MODE_FIFO_KHR;
++    if (n > 16) n = 16;
++    q(s_vk.phys, s_vk.surface, &n, m);
++    int mailbox = 0, immediate = 0;
++    for (u32 i = 0; i < n; i++) {
++        if (m[i] == VK_PRESENT_MODE_MAILBOX_KHR) mailbox = 1;
++        if (m[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) immediate = 1;
++    }
++    return mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : immediate ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
++}
++
++/* ---- FXAA pass ---------------------------------------------------------------------- */
++static void vka_fxaa_drop_targets(void)
++{
++    for (u32 i = 0; i < 8; i++) {
++        if (s_vk.fx_fb[i])   { pvkDestroyFramebuffer(s_vk.device, s_vk.fx_fb[i], NULL);  s_vk.fx_fb[i] = VK_NULL_HANDLE; }
++        if (s_vk.fx_view[i]) { pvkDestroyImageView(s_vk.device, s_vk.fx_view[i], NULL);  s_vk.fx_view[i] = VK_NULL_HANDLE; }
++    }
++    if (s_vk.fx_pipe) { pvkDestroyPipeline(s_vk.device, s_vk.fx_pipe, NULL); s_vk.fx_pipe = VK_NULL_HANDLE; }
++    if (s_pl.pipe)    { pvkDestroyPipeline(s_vk.device, s_pl.pipe, NULL);    s_pl.pipe = VK_NULL_HANDLE; }
++    if (s_vk.fx_rp)   { pvkDestroyRenderPass(s_vk.device, s_vk.fx_rp, NULL); s_vk.fx_rp = VK_NULL_HANDLE; }
++}
++
++static void vka_fxaa_shutdown(void)
++{
++    if (!s_vk.device) return;
++    vka_fxaa_drop_targets();
++    vka_pl_shutdown();
++    if (s_vk.fx_layout) pvkDestroyPipelineLayout(s_vk.device, s_vk.fx_layout, NULL);
++    if (s_vk.fx_pool)   pvkDestroyDescriptorPool(s_vk.device, s_vk.fx_pool, NULL);
++    if (s_vk.fx_dsl)    pvkDestroyDescriptorSetLayout(s_vk.device, s_vk.fx_dsl, NULL);
++    if (s_vk.fx_smp)    pvkDestroySampler(s_vk.device, s_vk.fx_smp, NULL);
++    if (s_vk.fx_vs)     pvkDestroyShaderModule(s_vk.device, s_vk.fx_vs, NULL);
++    if (s_vk.fx_fs)     pvkDestroyShaderModule(s_vk.device, s_vk.fx_fs, NULL);
++    s_vk.fx_layout = VK_NULL_HANDLE; s_vk.fx_pool = VK_NULL_HANDLE; s_vk.fx_dsl = VK_NULL_HANDLE;
++    s_vk.fx_smp = VK_NULL_HANDLE; s_vk.fx_vs = VK_NULL_HANDLE; s_vk.fx_fs = VK_NULL_HANDLE;
++    s_vk.fx_ready = 0;
++}
++
++/* Objects that do not depend on the swapchain: shaders, sampler, set and layout. */
++static int vka_fxaa_init(void)
++{
++    VkShaderModuleCreateInfo smi = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++                                     .codeSize = sizeof vka_spv_fullscreen_vert, .pCode = vka_spv_fullscreen_vert };
++    if (pvkCreateShaderModule(s_vk.device, &smi, NULL, &s_vk.fx_vs) != VK_SUCCESS) return -1;
++    smi.codeSize = sizeof vka_spv_fxaa_frag; smi.pCode = vka_spv_fxaa_frag;
++    if (pvkCreateShaderModule(s_vk.device, &smi, NULL, &s_vk.fx_fs) != VK_SUCCESS) return -1;
++    VkSamplerCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
++                                .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
++                                .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++                                .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++                                .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE };
++    if (pvkCreateSampler(s_vk.device, &sci, NULL, &s_vk.fx_smp) != VK_SUCCESS) return -1;
++    VkDescriptorSetLayoutBinding b = { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++                                       .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT };
++    VkDescriptorSetLayoutCreateInfo dli = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++                                            .bindingCount = 1, .pBindings = &b };
++    if (pvkCreateDescriptorSetLayout(s_vk.device, &dli, NULL, &s_vk.fx_dsl) != VK_SUCCESS) return -1;
++    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 };
++    VkDescriptorPoolCreateInfo dpi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
++                                       .maxSets = 2, .poolSizeCount = 1, .pPoolSizes = &ps };
++    if (pvkCreateDescriptorPool(s_vk.device, &dpi, NULL, &s_vk.fx_pool) != VK_SUCCESS) return -1;
++    VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
++                                        .descriptorPool = s_vk.fx_pool, .descriptorSetCount = 1,
++                                        .pSetLayouts = &s_vk.fx_dsl };
++    if (pvkAllocateDescriptorSets(s_vk.device, &dai, &s_vk.fx_set) != VK_SUCCESS) return -1;
++    if (pvkAllocateDescriptorSets(s_vk.device, &dai, &s_pl.set) != VK_SUCCESS) s_pl.set = VK_NULL_HANDLE;
++    VkDescriptorImageInfo ii = { .sampler = s_vk.fx_smp, .imageView = s_vk.color.view,
++                                 .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
++    VkWriteDescriptorSet w = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s_vk.fx_set,
++                               .dstBinding = 0, .descriptorCount = 1,
++                               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii };
++    pvkUpdateDescriptorSets(s_vk.device, 1, &w, 0, NULL);
++    VkPushConstantRange pr = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16 };
++    VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++                                       .setLayoutCount = 1, .pSetLayouts = &s_vk.fx_dsl,
++                                       .pushConstantRangeCount = 1, .pPushConstantRanges = &pr };
++    if (pvkCreatePipelineLayout(s_vk.device, &pli, NULL, &s_vk.fx_layout) != VK_SUCCESS) return -1;
++    s_vk.fx_ready = 1;
++    return 0;
++}
++
++/* Render pass, pipeline and framebuffers for the current swapchain. */
++static int vka_fxaa_make_targets(void)
++{
++    vka_fxaa_drop_targets();
++    if (!s_vk.fx_ready || !s_vk.sc_attach_ok || !s_vk.swapchain) return -1;
++    VkAttachmentDescription ad = { .format = s_vk.sc_format, .samples = VK_SAMPLE_COUNT_1_BIT,
++                                   .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
++                                   .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
++                                   .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
++                                   .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++                                   .finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR };
++    VkAttachmentReference ar = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
++    VkSubpassDescription sd = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
++                                .colorAttachmentCount = 1, .pColorAttachments = &ar };
++    VkSubpassDependency dep = { .srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0,
++                                .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++                                .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++                                .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT };
++    VkRenderPassCreateInfo rpi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
++                                   .attachmentCount = 1, .pAttachments = &ad, .subpassCount = 1,
++                                   .pSubpasses = &sd, .dependencyCount = 1, .pDependencies = &dep };
++    if (pvkCreateRenderPass(s_vk.device, &rpi, NULL, &s_vk.fx_rp) != VK_SUCCESS) return -1;
++    for (u32 i = 0; i < s_vk.sc_count; i++) {
++        VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = s_vk.sc_images[i],
++                                     .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = s_vk.sc_format,
++                                     .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
++        if (pvkCreateImageView(s_vk.device, &vi, NULL, &s_vk.fx_view[i]) != VK_SUCCESS) return -1;
++        VkFramebufferCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = s_vk.fx_rp,
++                                       .attachmentCount = 1, .pAttachments = &s_vk.fx_view[i],
++                                       .width = s_vk.sc_extent.width, .height = s_vk.sc_extent.height, .layers = 1 };
++        if (pvkCreateFramebuffer(s_vk.device, &fi, NULL, &s_vk.fx_fb[i]) != VK_SUCCESS) return -1;
++    }
++    VkPipelineShaderStageCreateInfo st[2] = {
++        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
++          .module = s_vk.fx_vs, .pName = "main" },
++        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
++          .module = s_vk.fx_fs, .pName = "main" } };
++    VkPipelineVertexInputStateCreateInfo vin = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
++    VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
++                                                  .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
++    VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
++                                             .viewportCount = 1, .scissorCount = 1 };
++    VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
++                                                  .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE,
++                                                  .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f };
++    VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
++                                                .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
++    VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xF };
++    VkPipelineColorBlendStateCreateInfo cb = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
++                                               .attachmentCount = 1, .pAttachments = &cba };
++    VkDynamicState dyn[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
++    VkPipelineDynamicStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
++                                            .dynamicStateCount = 2, .pDynamicStates = dyn };
++    VkGraphicsPipelineCreateInfo gci = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
++                                         .stageCount = 2, .pStages = st, .pVertexInputState = &vin,
++                                         .pInputAssemblyState = &ia, .pViewportState = &vp,
++                                         .pRasterizationState = &rs, .pMultisampleState = &ms,
++                                         .pColorBlendState = &cb, .pDynamicState = &ds,
++                                         .layout = s_vk.fx_layout, .renderPass = s_vk.fx_rp };
++    if (pvkCreateGraphicsPipelines(s_vk.device, s_vk.pcache, 1, &gci, NULL, &s_vk.fx_pipe) != VK_SUCCESS) return -1;
++    /* The port layer: same full-screen triangle, premultiplied alpha over the game image. */
++    VkShaderModule lfs = VK_NULL_HANDLE;
++    VkShaderModuleCreateInfo lsm = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++                                     .codeSize = sizeof vka_spv_layer_frag, .pCode = vka_spv_layer_frag };
++    if (s_pl.set && pvkCreateShaderModule(s_vk.device, &lsm, NULL, &lfs) == VK_SUCCESS) {
++        st[1].module = lfs;
++        VkPipelineColorBlendAttachmentState lba = {
++            .blendEnable = VK_TRUE,
++            .srcColorBlendFactor = VK_BLEND_FACTOR_ONE, .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
++            .colorBlendOp = VK_BLEND_OP_ADD,
++            .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
++            .alphaBlendOp = VK_BLEND_OP_ADD, .colorWriteMask = 0xF };
++        cb.pAttachments = &lba;
++        if (pvkCreateGraphicsPipelines(s_vk.device, s_vk.pcache, 1, &gci, NULL, &s_pl.pipe) != VK_SUCCESS)
++            s_pl.pipe = VK_NULL_HANDLE;
++        pvkDestroyShaderModule(s_vk.device, lfs, NULL);
++    }
++    return 0;
++}
++
++/* Record the final pass: the offscreen frame through the full-screen shader into
++ * swapchain image `idx`, letterboxed into `fit`. FXAA on or off, the same pass (the
++ * push constant switches the filter), so both share one code path. */
++static void vka_record_final_pass(VkCommandBuffer cb, u32 idx, vk_rect fit, int fxaa)
++{
++    VkClearValue black = { .color = { { 0.0f, 0.0f, 0.0f, 1.0f } } };
++    VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = s_vk.fx_rp,
++                                  .framebuffer = s_vk.fx_fb[idx],
++                                  .renderArea = { { 0, 0 }, s_vk.sc_extent },
++                                  .clearValueCount = 1, .pClearValues = &black };
++    pvkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
++    pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_vk.fx_pipe);
++    pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_vk.fx_layout, 0, 1, &s_vk.fx_set, 0, NULL);
++    VkViewport v = { (float)fit.x, (float)fit.y, (float)fit.w, (float)fit.h, 0.0f, 1.0f };
++    VkRect2D sc = { { (int32_t)fit.x, (int32_t)fit.y }, { fit.w, fit.h } };
++    pvkCmdSetViewport(cb, 0, 1, &v);
++    pvkCmdSetScissor(cb, 0, 1, &sc);
++    float pc[4] = { 1.0f / (float)s_vk.width, 1.0f / (float)s_vk.height, fxaa ? 1.0f : 0.0f, 0.0f };
++    pvkCmdPushConstants(cb, s_vk.fx_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
++    pvkCmdDraw(cb, 3, 1, 0, 0);
++    vka_pl_draw(cb);
++    pvkCmdEndRenderPass(cb);
++}
++
++/* ---- surface lifecycle -------------------------------------------------------------- */
++/* 0: the window is the one the swapchain was made for (or was rebuilt), -1: no window. */
++static int vka_window_check(void)
++{
++    if (!g_jsx_host) return -1;
++    if (s_vk.surface && s_vk.swapchain && g_jsx_host->window_generation() == s_vk.win_gen) return 0;
++    vk_device_idle();
++    vka_fxaa_drop_targets();
++    if (s_vk.swapchain) { pvkDestroySwapchainKHR(s_vk.device, s_vk.swapchain, NULL); s_vk.swapchain = VK_NULL_HANDLE; }
++    if (s_vk.surface)   { pvkDestroySurfaceKHR(s_vk.instance, s_vk.surface, NULL);  s_vk.surface = VK_NULL_HANDLE; }
++    vka_window_release();
++    if (vka_window_acquire()) return -1;            /* blocks while the app is in the background */
++    if (vka_surface_create()) return -1;
++    VkBool32 ok = VK_FALSE;
++    pvkGetPhysicalDeviceSurfaceSupportKHR(s_vk.phys, s_vk.queue_family, s_vk.surface, &ok);
++    if (!ok) { VK_LOG("the new surface cannot be presented from queue family %u\n", s_vk.queue_family); return -1; }
++    if (vk_create_swapchain() != 0) return -1;      /* also remakes the final-pass targets */
++    VK_LOG("surface rebuilt after a window change\n");
++    return 0;
++}
++
++/* ---- FPS limit and pacing ----------------------------------------------------------- */
++/* 1: present this frame; 0: drop it (over the FPS limit). Never blocks for long: the
++ * frame thread also drives the guest's vblank clock. */
++static int vka_limiter_admit(void)
++{
++    const JsxGraphicsSettings* g = vka_gfx();
++    const u64 now = vka_now_ns();
++    if (!g || !g->fps_limit) { s_vk.next_present_ns = 0; return 1; }
++    const u64 period = 1000000000ull / g->fps_limit;
++    if (!s_vk.next_present_ns) { s_vk.next_present_ns = now + period; return 1; }
++    if (now + period / 8 < s_vk.next_present_ns) {
++        /* Early. With pacing, wait out a short remainder (at most 4 ms) instead of
++         * dropping a frame that is almost on time. */
++        const u64 left = s_vk.next_present_ns - now;
++        if (!g->frame_pacing || left > 4000000ull) return 0;
++        struct timespec ts = { 0, (long)left };
++        nanosleep(&ts, NULL);
++    }
++    s_vk.next_present_ns += period;
++    if (s_vk.next_present_ns + period < vka_now_ns()) s_vk.next_present_ns = vka_now_ns() + period;  /* fell behind */
++    return 1;
++}
++
++static void vka_report(int presented, double gpu_wait_ms)
++{
++    if (!g_jsx_host || !g_jsx_host->report_frame) return;
++    const u64 now = vka_now_ns();
++    JsxFrameStats st = { .size = sizeof st, .presented = (uint32_t)presented,
++                         .cpu_frame_ms = s_vk.last_flip_ns ? (double)(now - s_vk.last_flip_ns) / 1e6 : 0.0,
++                         .gpu_wait_ms = gpu_wait_ms, .draws = s_g.last_draws,
++                         .pipelines_built = s_vk.pipes_built_frame };
++    s_vk.last_flip_ns = now;
++    s_vk.pipes_built_frame = 0;
++    g_jsx_host->report_frame(&st);
++    if (presented && !s_vk.first_frame_reported) {
++        s_vk.first_frame_reported = 1;
++        if (g_jsx_host->report_status) g_jsx_host->report_status(JSX_STATUS_FIRST_FRAME, "first frame presented");
++    }
++}
++
++/* ---- pipeline cache ----------------------------------------------------------------- */
++static void vka_pcache_path(char* out, size_t n)
++{
++    snprintf(out, n, "%s/vk_pipeline_cache.bin", (g_jsx_host && g_jsx_host->cache_root) ? g_jsx_host->cache_root : ".");
++}
++
++static void vka_pcache_create(void)
++{
++    const JsxGraphicsSettings* g = vka_gfx();
++    PFN_vkCreatePipelineCache create = (PFN_vkCreatePipelineCache)pvkGetDeviceProcAddr(s_vk.device, "vkCreatePipelineCache");
++    if (!create) return;
++    void* data = NULL; size_t size = 0;
++    if (g && g->pipeline_cache) {
++        char p[1024]; vka_pcache_path(p, sizeof p);
++        FILE* f = fopen(p, "rb");
++        if (f) {
++            fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
++            if (sz > 32 && sz < (64l << 20) && (data = malloc((size_t)sz)) && fread(data, 1, (size_t)sz, f) == (size_t)sz)
++                size = (size_t)sz;
++            fclose(f);
++        }
++    }
++    VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
++                                     .initialDataSize = size, .pInitialData = data };
++    /* A cache from another driver or version is rejected by the driver's header check
++     * (or ignored); retry empty so a stale file never stops the game. */
++    if (create(s_vk.device, &ci, NULL, &s_vk.pcache) != VK_SUCCESS) {
++        ci.initialDataSize = 0; ci.pInitialData = NULL;
++        if (create(s_vk.device, &ci, NULL, &s_vk.pcache) != VK_SUCCESS) s_vk.pcache = VK_NULL_HANDLE;
++    }
++    VK_LOG("pipeline cache: %zu bytes loaded\n", size);
++    free(data);
++}
++
++static void vka_pcache_save(void)
++{
++    const JsxGraphicsSettings* g = vka_gfx();
++    if (!s_vk.pcache || !g || !g->pipeline_cache || !s_vk.pcache_dirty) return;
++    PFN_vkGetPipelineCacheData get = (PFN_vkGetPipelineCacheData)pvkGetDeviceProcAddr(s_vk.device, "vkGetPipelineCacheData");
++    if (!get) return;
++    size_t size = 0;
++    if (get(s_vk.device, s_vk.pcache, &size, NULL) != VK_SUCCESS || !size) return;
++    void* data = malloc(size);
++    if (!data) return;
++    if (get(s_vk.device, s_vk.pcache, &size, data) == VK_SUCCESS) {
++        char p[1024], tmp[1100]; vka_pcache_path(p, sizeof p);
++        snprintf(tmp, sizeof tmp, "%s.tmp", p);
++        FILE* f = fopen(tmp, "wb");
++        if (f) {
++            const int ok = fwrite(data, 1, size, f) == size;
++            fclose(f);
++            if (ok) rename(tmp, p);
++            s_vk.pcache_dirty = 0;
++        }
++    }
++    free(data);
++}
++
++static void vka_pcache_destroy(void)
++{
++    vka_pcache_save();
++    PFN_vkDestroyPipelineCache d = (PFN_vkDestroyPipelineCache)pvkGetDeviceProcAddr(s_vk.device, "vkDestroyPipelineCache");
++    if (s_vk.pcache && d) d(s_vk.device, s_vk.pcache, NULL);
++    s_vk.pcache = VK_NULL_HANDLE;
++}
++
++/* ---- BC1/BC2/BC3 (DXT1/3/5) to RGBA8 ------------------------------------------------ */
++static void vka_bc_color(const u8* b, u8 out[16][4], int dxt1)
++{
++    const u32 c0 = (u32)b[0] | ((u32)b[1] << 8), c1 = (u32)b[2] | ((u32)b[3] << 8);
++    u8 pal[4][4];
++    for (int k = 0; k < 2; k++) {
++        const u32 c = k ? c1 : c0;
++        pal[k][0] = (u8)(((c >> 11) & 31) * 255 / 31);
++        pal[k][1] = (u8)(((c >> 5) & 63) * 255 / 63);
++        pal[k][2] = (u8)((c & 31) * 255 / 31);
++        pal[k][3] = 255;
++    }
++    if (!dxt1 || c0 > c1) {
++        for (int i = 0; i < 3; i++) {
++            pal[2][i] = (u8)((2 * pal[0][i] + pal[1][i]) / 3);
++            pal[3][i] = (u8)((pal[0][i] + 2 * pal[1][i]) / 3);
++        }
++        pal[2][3] = pal[3][3] = 255;
++    } else {
++        for (int i = 0; i < 3; i++) { pal[2][i] = (u8)((pal[0][i] + pal[1][i]) / 2); pal[3][i] = 0; }
++        pal[2][3] = 255; pal[3][3] = 0;
++    }
++    const u32 idx = (u32)b[4] | ((u32)b[5] << 8) | ((u32)b[6] << 16) | ((u32)b[7] << 24);
++    for (int p = 0; p < 16; p++) memcpy(out[p], pal[(idx >> (2 * p)) & 3], 4);
++}
++
++/* Decode `rows` block rows of `w`x`h` BC data (row_bytes apart) into tightly packed
++ * RGBA8 (w*4 bytes per row). block = 8 (BC1) or 16 (BC2/BC3). */
++static void vka_bc_decode(u32 block, int bc2, const u8* src, u32 row_bytes, u32 rows, u32 w, u32 h, u8* dst)
++{
++    const u32 bw = (w + 3) / 4;
++    for (u32 by = 0; by < rows; by++) {
++        for (u32 bx = 0; bx < bw; bx++) {
++            const u8* b = src + (size_t)by * row_bytes + (size_t)bx * block;
++            u8 px[16][4];
++            if (block == 8) {
++                vka_bc_color(b, px, 1);
++            } else {
++                vka_bc_color(b + 8, px, 0);
++                if (bc2) {
++                    for (int p = 0; p < 16; p++) { const u8 a = (b[p / 2] >> (4 * (p & 1))) & 15; px[p][3] = (u8)(a * 17); }
++                } else {
++                    u8 a[8]; a[0] = b[0]; a[1] = b[1];
++                    if (a[0] > a[1]) for (int k = 1; k < 7; k++) a[k + 1] = (u8)(((7 - k) * a[0] + k * a[1]) / 7);
++                    else { for (int k = 1; k < 5; k++) a[k + 1] = (u8)(((5 - k) * a[0] + k * a[1]) / 5); a[6] = 0; a[7] = 255; }
++                    uint64_t bits = 0;
++                    for (int k = 0; k < 6; k++) bits |= (uint64_t)b[2 + k] << (8 * k);
++                    for (int p = 0; p < 16; p++) px[p][3] = a[(bits >> (3 * p)) & 7];
++                }
++            }
++            for (int p = 0; p < 16; p++) {
++                const u32 x = bx * 4 + (u32)(p & 3), y = by * 4 + (u32)(p >> 2);
++                if (x < w && y < h) memcpy(dst + ((size_t)y * w + x) * 4, px[p], 4);
++            }
++        }
++    }
++}
+diff --git a/libs/video/rsx_vk_port_layer.inc b/libs/video/rsx_vk_port_layer.inc
+new file mode 100644
+index 0000000..cc24259
+--- /dev/null
++++ b/libs/video/rsx_vk_port_layer.inc
+@@ -0,0 +1,180 @@
++/*
++ * rsx_vk_port_layer.inc -- the title port's own screen layer on the Android Vulkan
++ * backend (included by rsx_vk_android.inc).
++ *
++ * On Windows the D3D12 backend hosts a set of hooks the jsp-vs-ex glue uses for its
++ * enhancements. This file gives the Vulkan backend the same symbols and implements
++ * the ones that draw on top of the frame:
++ *
++ *   - jsp_overlay_* (patch 2517): the CPU canvas of jsp_overlay.h (Port Settings page,
++ *     Training readout), uploaded when it changes and alpha-blended in the final pass;
++ *   - g_rsx_stamp / g_rsx_stamp2: small RGBA pictures at guest 1280x720 positions
++ *     (FPS counter, "KOs to win", ...), composed into the same layer;
++ *   - g_tex_patch_hook: called by the shared draw engine before a texture is decoded
++ *     (rsx_draw_engine.c), so the "Exit Game" label and the two-page menu's pictures work;
++ *   - rsx_d3d12_request_close: "Exit Game" ends the session (pump returns -1).
++ *
++ * Present but NOT applied on Vulkan (the glue's switches for them have no effect, and
++ * the launcher greys those settings out): g_rsx_ui_scale (HUD size), g_rsx_aa_mode
++ * (in-frame AA of the D3D12 path; the Android FXAA is the final-pass one),
++ * g_rsx_tint_rects, g_rsx_copy_rects, jsp_menu_label_set/panel (replaced menu labels).
++ */
++#include "jsp_overlay.h"
++
++const u32* (*g_rsx_stamp)(short* x, short* y, short* w, short* h, short* show_w, short* show_h) = NULL;
++const u32* (*g_rsx_stamp2)(short* x, short* y, short* w, short* h, short* show_w, short* show_h) = NULL;
++int   (*g_rsx_tint_rects)(short (*rects)[4], float (*rgb)[3], int max) = NULL;
++int   (*g_rsx_copy_rects)(short (*rects)[6], int max) = NULL;
++float (*g_rsx_ui_scale)(u32 rt_off, const float box[4], float* ax, float* ay) = NULL;
++int   (*g_rsx_aa_mode)(u32 rt_off) = 0;
++void  (*g_tex_patch_hook)(u32 off, u32 w, u32 h, u32 fmt) = 0;
++
++static volatile int s_vka_menu_label_mask, s_vka_menu_label_panel, s_vka_close_requested;
++void jsp_menu_label_set(int mask) { s_vka_menu_label_mask = mask; }
++void jsp_menu_label_panel(int panel_id) { s_vka_menu_label_panel = panel_id; }
++void rsx_d3d12_request_close(void) { s_vka_close_requested = 1; }
++
++static struct {
++    vk_image   img;
++    vk_buffer  staging;
++    int        w, h;            /* layer size in pixels                         */
++    int        fresh;           /* image still UNDEFINED                         */
++    int        visible;         /* something is drawn in it                      */
++    int        dirty;           /* staging holds a new picture to upload         */
++    unsigned   ov_gen;          /* jov.gen composed last                         */
++    int        ov_was_active;
++    uint64_t   stamp_key;       /* hash of the stamps composed last              */
++    VkDescriptorSet set;
++    VkPipeline pipe;
++} s_pl;
++
++static uint64_t vka_pl_hash(uint64_t h, const void* p, size_t n)
++{
++    const uint8_t* b = (const uint8_t*)p;
++    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001B3ull;
++    return h;
++}
++
++static void vka_pl_drop_image(void)
++{
++    if (!s_vk.device) return;
++    vk_destroy_image(&s_pl.img);
++    vk_destroy_buffer(&s_pl.staging);
++    memset(&s_pl.img, 0, sizeof s_pl.img);
++    memset(&s_pl.staging, 0, sizeof s_pl.staging);
++    s_pl.w = s_pl.h = 0;
++}
++
++static int vka_pl_make_image(int w, int h)
++{
++    if (s_pl.w == w && s_pl.h == h && s_pl.img.img) return 0;
++    vk_device_idle();
++    vka_pl_drop_image();
++    if (vk_create_image(&s_pl.img, VK_FORMAT_R8G8B8A8_UNORM, (u32)w, (u32)h,
++                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT) ||
++        vk_create_host_buffer(&s_pl.staging, (VkDeviceSize)w * h * 4u, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
++        vka_pl_drop_image();
++        return -1;
++    }
++    s_pl.w = w; s_pl.h = h; s_pl.fresh = 1;
++    if (s_pl.set) {
++        VkDescriptorImageInfo ii = { .sampler = s_vk.fx_smp, .imageView = s_pl.img.view,
++                                     .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
++        VkWriteDescriptorSet wr = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s_pl.set,
++                                    .dstBinding = 0, .descriptorCount = 1,
++                                    .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii };
++        pvkUpdateDescriptorSets(s_vk.device, 1, &wr, 0, NULL);
++    }
++    return 0;
++}
++
++/* One stamp, opaque RGBA (R in the low byte), scaled from guest 1280x720 positions. */
++static void vka_pl_stamp(uint8_t* dst, int lw, int lh, const u32* px, short x, short y, short w, short h,
++                         short show_w, short show_h)
++{
++    if (!px || w <= 0 || h <= 0 || show_w <= 0 || show_h <= 0) return;
++    const float sx = (float)lw / 1280.0f, sy = (float)lh / 720.0f;
++    const int x0 = (int)(x * sx), y0 = (int)(y * sy);
++    const int dw = (int)(show_w * sx + 0.5f), dh = (int)(show_h * sy + 0.5f);
++    for (int j = 0; j < dh; j++) {
++        const int ty = y0 + j;
++        if (ty < 0 || ty >= lh) continue;
++        const int srow = (int)((j + 0.5f) * h / dh);
++        for (int i = 0; i < dw; i++) {
++            const int tx = x0 + i;
++            if (tx < 0 || tx >= lw) continue;
++            const int scol = (int)((i + 0.5f) * w / dw);
++            const u32 c = px[srow * w + scol];
++            uint8_t* d = dst + ((size_t)ty * lw + tx) * 4;
++            const unsigned a = c >> 24;
++            d[0] = (uint8_t)((c & 0xFF) * a / 255); d[1] = (uint8_t)(((c >> 8) & 0xFF) * a / 255);
++            d[2] = (uint8_t)(((c >> 16) & 0xFF) * a / 255); d[3] = (uint8_t)a;
++        }
++    }
++}
++
++/* Outside the render pass: compose the layer when something changed and record its upload. */
++static void vka_pl_update(VkCommandBuffer cb, vk_rect fit)
++{
++    if (!s_pl.pipe) return;
++    jsp_overlay_set_output((int)fit.w, (int)fit.h);
++    struct { const u32* p; short x, y, w, h, sw, sh; } st[2];
++    memset(st, 0, sizeof st);
++    if (g_rsx_stamp)  st[0].p = g_rsx_stamp(&st[0].x, &st[0].y, &st[0].w, &st[0].h, &st[0].sw, &st[0].sh);
++    if (g_rsx_stamp2) st[1].p = g_rsx_stamp2(&st[1].x, &st[1].y, &st[1].w, &st[1].h, &st[1].sw, &st[1].sh);
++    uint64_t key = 0xCBF29CE484222325ull;
++    for (int k = 0; k < 2; k++) {
++        if (!st[k].p || st[k].w <= 0 || st[k].h <= 0) continue;
++        key = vka_pl_hash(key, &st[k].x, sizeof(short) * 6);
++        key = vka_pl_hash(key, st[k].p, (size_t)st[k].w * st[k].h * 4u);
++    }
++    const int ov = jsp_overlay_active();
++    if (key == s_pl.stamp_key && ov == s_pl.ov_was_active && (!ov || jov.gen == s_pl.ov_gen) && !s_pl.dirty) {
++        if (!s_pl.visible) return;
++    } else {
++        if (!jov_try_lock()) return;            /* an edit is open: keep the last picture */
++        const int lw = ov && jov.px ? jov.w : 1280, lh = ov && jov.px ? jov.h : 720;
++        const int any = (ov && jov.px) || st[0].p || st[1].p;
++        if (any && vka_pl_make_image(lw, lh) == 0) {
++            uint8_t* dst = (uint8_t*)s_pl.staging.ptr;
++            if (ov && jov.px) memcpy(dst, jov.px, (size_t)lw * lh * 4u);
++            else memset(dst, 0, (size_t)lw * lh * 4u);
++            for (int k = 0; k < 2; k++)
++                vka_pl_stamp(dst, lw, lh, st[k].p, st[k].x, st[k].y, st[k].w, st[k].h, st[k].sw, st[k].sh);
++            s_pl.dirty = 1;
++        }
++        s_pl.ov_gen = jov.gen;
++        jov_unlock();
++        s_pl.ov_was_active = ov;
++        s_pl.stamp_key = key;
++        s_pl.visible = any && s_pl.img.img;
++    }
++    if (!s_pl.visible || !s_pl.dirty) return;
++    vk_barrier_image_on(cb, s_pl.img.img, VK_IMAGE_ASPECT_COLOR_BIT,
++                        s_pl.fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL);
++    s_pl.fresh = 0;
++    VkBufferImageCopy region = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++                                 .imageExtent = { (u32)s_pl.w, (u32)s_pl.h, 1 } };
++    pvkCmdCopyBufferToImage(cb, s_pl.staging.buf, s_pl.img.img, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
++    VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++                           .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT };
++    pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++                          0, 1, &mb, 0, NULL, 0, NULL);
++    s_pl.dirty = 0;
++}
++
++/* Inside the final render pass, after the game image. */
++static void vka_pl_draw(VkCommandBuffer cb)
++{
++    if (!s_pl.visible || !s_pl.pipe || !s_pl.set || !s_pl.img.img || s_pl.fresh) return;
++    pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pl.pipe);
++    pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_vk.fx_layout, 0, 1, &s_pl.set, 0, NULL);
++    pvkCmdDraw(cb, 3, 1, 0, 0);
++}
++
++static void vka_pl_shutdown(void)
++{
++    if (s_pl.pipe && s_vk.device) pvkDestroyPipeline(s_vk.device, s_pl.pipe, NULL);
++    vka_pl_drop_image();
++    memset(&s_pl, 0, sizeof s_pl);
++}
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index f78c66f..9ec2ac0 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -55,8 +55,12 @@
+ 
+ /* SDL2 is already required off Windows (cellPad, cellAudio); here it only
+  * opens the optional window. Same include style as those two. */
++#if defined(__ANDROID__)
++#include "rsx_vk_android.h"   /* ANativeWindow + host API instead of SDL2 */
++#else
+ #include <SDL2/SDL.h>
+ #include <SDL2/SDL_vulkan.h>
++#endif
+ 
+ #include <dlfcn.h>
+ #include <pthread.h>
+@@ -218,7 +222,32 @@ typedef struct vk_state {
+     int              indep_blend_ok;  /* independentBlend: per-target MRT state */
+     u32              max_dim;         /* maxImageDimension2D of the device  */
+     int              windowed;
++#if defined(__ANDROID__)
++    void*            window;          /* ANativeWindow*, owned by the host  */
++    u32              win_gen;         /* host window generation it belongs to */
++    VkFormat         sc_format;
++    int              sc_attach_ok;    /* swapchain images can be render targets */
++    VkPipelineCache  pcache;
++    int              pcache_dirty;
++    u64              pcache_saved_ns;
++    u64              next_present_ns, last_flip_ns;
++    u32              pipes_built_frame;
++    int              first_frame_reported;
++    int              readback_on;     /* CPU readback of each frame (diagnostics only) */
++    int              fx_ready;
++    VkShaderModule   fx_vs, fx_fs;
++    VkSampler        fx_smp;
++    VkDescriptorSetLayout fx_dsl;
++    VkDescriptorPool fx_pool;
++    VkDescriptorSet  fx_set;
++    VkPipelineLayout fx_layout;
++    VkRenderPass     fx_rp;
++    VkPipeline       fx_pipe;
++    VkImageView      fx_view[8];
++    VkFramebuffer    fx_fb[8];
++#else
+     SDL_Window*      window;
++#endif
+     const char*      inst_exts[16];
+     u32              inst_ext_count;
+     VkSurfaceKHR     surface;
+@@ -241,6 +270,15 @@ typedef struct vk_state {
+ static vk_state s_vk;
+ 
+ #define VK_LOG(...)  fprintf(stderr, "[RSX vulkan] " __VA_ARGS__)
++#if defined(__ANDROID__)
++/* Pipelines go through the persistent cache (shader cache setting). */
++#  define VK_PCACHE (s_vk.pcache_dirty = 1, s_vk.pipes_built_frame++, s_vk.pcache)
++/* Upscale filter setting: 0 linear (default), 1 nearest (sharp pixels). */
++#  define VK_PRESENT_FILTER ((vka_gfx() && vka_gfx()->upscale_filter == 1) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR)
++#else
++#  define VK_PCACHE VK_NULL_HANDLE
++#  define VK_PRESENT_FILTER VK_FILTER_LINEAR
++#endif
+ #define VK_CHECK(call, what)                                               \
+     do { VkResult r_ = (call);                                             \
+          if (r_ != VK_SUCCESS) {                                           \
+@@ -252,6 +290,21 @@ static vk_state s_vk;
+  * -------------------------------------------------------------------------*/
+ static int vk_load_library(void)
+ {
++#if defined(__ANDROID__)
++    /* The driver the player chose (the system one, or Turnip loaded through
++     * libadrenotools) is already loaded by the host in this process: use its entry. */
++    if (g_jsx_host && g_jsx_host->vk_get_instance_proc_addr) {
++        pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)g_jsx_host->vk_get_instance_proc_addr();
++        if (pvkGetInstanceProcAddr) {
++            VK_LOG("driver: %s\n", g_jsx_host->driver_label ? g_jsx_host->driver_label : "?");
++#define LOAD_G_HOST(name) \
++            if (!(p##name = (PFN_##name)pvkGetInstanceProcAddr(VK_NULL_HANDLE, #name))) \
++                { VK_LOG("missing global function " #name "\n"); return -1; }
++            VK_GLOBAL_FNS(LOAD_G_HOST)
++            return 0;
++        }
++    }
++#endif
+     static const char* names[] = { "libvulkan.so.1", "libvulkan.so" };
+     for (size_t i = 0; i < sizeof names / sizeof names[0] && !s_vk.lib; i++)
+         s_vk.lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+@@ -749,6 +802,9 @@ static VkSampler vk_unit_sampler(const rsx_texture_state* t)
+         .borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+     };
+     VkSampler smp = VK_NULL_HANDLE;
++#if defined(__ANDROID__)
++    vka_sampler_tune(&sci);              /* texture filtering setting */
++#endif
+     if (pvkCreateSampler(s_vk.device, &sci, NULL, &smp) != VK_SUCCESS) return VK_NULL_HANDLE;
+     s_vk.samp_cache[s_vk.samp_count].key = key;
+     s_vk.samp_cache[s_vk.samp_count].s   = smp;
+@@ -1034,7 +1090,7 @@ static VkPipeline vk_get_pipeline(int ztest, int zwrite, u32 cmp)
+         .pDynamicState = &dy, .layout = s_vk.pipe_layout, .renderPass = s_vk.render_pass,
+         .subpass = 0 };
+     VkPipeline p = VK_NULL_HANDLE;
+-    VkResult r = pvkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gci, NULL, &p);
++    VkResult r = pvkCreateGraphicsPipelines(s_vk.device, VK_PCACHE, 1, &gci, NULL, &p);
+     if (r != VK_SUCCESS) { VK_LOG("vkCreateGraphicsPipelines failed (%d)\n", (int)r); return VK_NULL_HANDLE; }
+     s_vk.pipelines[slot] = p;
+     return p;
+@@ -1375,7 +1431,7 @@ static VkPipeline vk_guest_pipeline(int vs, int fs, int ztest, int zwrite, u32 c
+         .pDynamicState = &dy, .layout = s_g.pipe_layout, .renderPass = s_vk.render_pass,
+         .subpass = 0 };
+     VkPipeline p = VK_NULL_HANDLE;
+-    VkResult r = pvkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gci, NULL, &p);
++    VkResult r = pvkCreateGraphicsPipelines(s_vk.device, VK_PCACHE, 1, &gci, NULL, &p);
+     if (r != VK_SUCCESS) {
+         VK_LOG("guest pipeline: vkCreateGraphicsPipelines failed (%d)\n", (int)r);
+         return VK_NULL_HANDLE;
+@@ -1715,6 +1771,12 @@ static int vk_env_on(const char* name)
+     return v && v[0] && v[0] != '0';
+ }
+ 
++#if defined(__ANDROID__)
++static void vka_fxaa_drop_targets(void);
++static void vka_window_release(void);
++static void vka_fxaa_drop_targets_fwd(void) { if (s_vk.device) vka_fxaa_drop_targets(); }
++static void vka_window_release_fwd(void) { vka_window_release(); }
++#endif
+ static void vk_window_drop(const char* why)
+ {
+     if (why) VK_LOG("window disabled, continuing headless: %s\n", why);
+@@ -1731,10 +1793,15 @@ static void vk_window_drop(const char* why)
+     }
+     if (s_vk.surface && s_vk.instance && pvkDestroySurfaceKHR)
+         pvkDestroySurfaceKHR(s_vk.instance, s_vk.surface, NULL);
++#if defined(__ANDROID__)
++    vka_fxaa_drop_targets_fwd();
++    vka_window_release_fwd();
++#else
+     if (s_vk.window) {
+         SDL_DestroyWindow(s_vk.window);
+         SDL_QuitSubSystem(SDL_INIT_VIDEO);
+     }
++#endif
+     s_vk.window = NULL;
+     s_vk.surface = VK_NULL_HANDLE;
+     s_vk.swapchain = VK_NULL_HANDLE;
+@@ -1743,6 +1810,23 @@ static void vk_window_drop(const char* why)
+     s_vk.windowed = 0;
+ }
+ 
++#if defined(__ANDROID__)
++static int vka_window_acquire(void);
++/* The game's window is the launcher's SurfaceView, handed over by the host. */
++static void vk_window_open(const char* title)
++{
++    (void)title;
++    if (!g_jsx_host || vka_window_acquire()) {
++        VK_LOG("no Android window: continuing headless\n");
++        return;
++    }
++    s_vk.windowed = 1;
++    s_vk.inst_exts[0] = VK_KHR_SURFACE_EXTENSION_NAME;
++    s_vk.inst_exts[1] = VK_KHR_ANDROID_SURFACE_EXTENSION_NAME;
++    s_vk.inst_ext_count = 2;
++    s_vk.hold_seconds = 0.0;
++}
++#else
+ static void vk_window_open(const char* title)
+ {
+     if (!vk_env_on("PS3RECOMP_VK_WINDOW")) return;
+@@ -1781,7 +1865,12 @@ static void vk_window_open(const char* title)
+     VK_LOG("window: SDL video driver '%s', %u surface extension(s)\n",
+            SDL_GetCurrentVideoDriver(), n);
+ }
++#endif
+ 
++#if defined(__ANDROID__)
++static VkPresentModeKHR vka_present_mode(void);
++static int vka_fxaa_make_targets(void);
++#endif
+ /* 0 on success, 1 when the window has no drawable area right now (the old swapchain is kept), -1 on failure. */
+ static int vk_create_swapchain(void)
+ {
+@@ -1820,7 +1909,12 @@ static int vk_create_swapchain(void)
+     VkExtent2D ext = caps.currentExtent;
+     if (ext.width == 0xFFFFFFFFu) {
+         int w = 0, hh = 0;
++#if defined(__ANDROID__)
++        w = ANativeWindow_getWidth((ANativeWindow*)s_vk.window);
++        hh = ANativeWindow_getHeight((ANativeWindow*)s_vk.window);
++#else
+         SDL_Vulkan_GetDrawableSize(s_vk.window, &w, &hh);
++#endif
+         ext.width = (u32)w; ext.height = (u32)hh;
+         if (ext.width  < caps.minImageExtent.width)  ext.width  = caps.minImageExtent.width;
+         if (ext.height < caps.minImageExtent.height) ext.height = caps.minImageExtent.height;
+@@ -1840,16 +1934,28 @@ static int vk_create_swapchain(void)
+     for (size_t k = 0; k < 4; k++)
+         if (caps.supportedCompositeAlpha & alphas[k]) { alpha = alphas[k]; break; }
+ 
++    VkImageUsageFlags sc_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    VkPresentModeKHR sc_mode = VK_PRESENT_MODE_FIFO_KHR;
++    VkSurfaceTransformFlagBitsKHR sc_xform = caps.currentTransform;
++#if defined(__ANDROID__)
++    /* Views of the old images must go before the old swapchain does. */
++    vka_fxaa_drop_targets_fwd();
++    /* The final pass (FXAA / letterbox) renders straight into the swapchain image. */
++    s_vk.sc_attach_ok = (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
++    if (s_vk.sc_attach_ok) sc_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++    sc_mode = vka_present_mode();        /* VSync setting */
++    s_vk.sc_format = fmt.format;
++#endif
+     VkSwapchainKHR old = s_vk.swapchain;
+     VkSwapchainCreateInfoKHR sci = {
+         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+         .surface = s_vk.surface, .minImageCount = count,
+         .imageFormat = fmt.format, .imageColorSpace = fmt.colorSpace,
+         .imageExtent = ext, .imageArrayLayers = 1,
+-        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++        .imageUsage = sc_usage,
+         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+-        .preTransform = caps.currentTransform, .compositeAlpha = alpha,
+-        .presentMode = VK_PRESENT_MODE_FIFO_KHR,   /* the one mode every driver has */
++        .preTransform = sc_xform, .compositeAlpha = alpha,
++        .presentMode = sc_mode,   /* FIFO (the one mode every driver has) unless VSync is off */
+         .clipped = VK_TRUE, .oldSwapchain = old,
+     };
+     VkSwapchainKHR sc = VK_NULL_HANDLE;
+@@ -1875,7 +1981,11 @@ static int vk_create_swapchain(void)
+ 
+     s_vk.sc_extent = ext;
+     s_vk.sc_count = n;
+-    VK_LOG("window swapchain %ux%u, %u images, format %d\n", ext.width, ext.height, n, (int)fmt.format);
++    VK_LOG("window swapchain %ux%u, %u images, format %d, present mode %d\n",
++           ext.width, ext.height, n, (int)fmt.format, (int)sc_mode);
++#if defined(__ANDROID__)
++    if (s_vk.fx_ready && vka_fxaa_make_targets()) VK_LOG("final pass targets failed: plain blit\n");
++#endif
+     return 0;
+ }
+ 
+@@ -1887,8 +1997,14 @@ static int s_vk_resized;
+ static int vk_window_hidden(void)
+ {
+     int w = 0, h = 0;
++#if defined(__ANDROID__)
++    if (!s_vk.window) return 1;
++    w = ANativeWindow_getWidth((ANativeWindow*)s_vk.window);
++    h = ANativeWindow_getHeight((ANativeWindow*)s_vk.window);
++#else
+     if (SDL_GetWindowFlags(s_vk.window) & SDL_WINDOW_MINIMIZED) return 1;
+     SDL_Vulkan_GetDrawableSize(s_vk.window, &w, &h);
++#endif
+     return w <= 0 || h <= 0;
+ }
+ 
+@@ -1920,9 +2036,24 @@ static vk_rect vk_window_fit(void)
+     return r;
+ }
+ 
++#if defined(__ANDROID__)
++#include "rsx_vk_android.inc"
++#endif
++
+ /* Blit the offscreen target into the next swapchain image and present it. */
+ static void vk_present_window(void)
+ {
++#if defined(__ANDROID__)
++    if (!s_vk.windowed) return;
++    if (vka_window_check() != 0) { vka_report(0, 0.0); return; }
++    if (!vka_limiter_admit()) { vka_report(0, 0.0); return; }   /* over the FPS limit: dropped */
++    if (s_vk.pcache_dirty && vka_now_ns() - s_vk.pcache_saved_ns > 30000000000ull) {
++        vka_pcache_save(); s_vk.pcache_saved_ns = vka_now_ns();
++    }
++    const u64 vka_t0 = vka_now_ns();
++    const int vka_pass = s_vk.fx_pipe != VK_NULL_HANDLE &&
++                         !(vka_gfx() && vka_gfx()->upscale_filter == 1 && !vka_gfx()->post_aa);
++#endif
+     if (!s_vk.windowed || !s_vk.swapchain) return;
+     if (vk_window_hidden()) return;
+     if (s_vk_resized) {
+@@ -1946,6 +2077,18 @@ static void vk_present_window(void)
+                                     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+     if (pvkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) { VK_LOG("vkBeginCommandBuffer (window) failed\n"); return; }
+     vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++#if defined(__ANDROID__)
++    if (vka_pass) {
++        /* The final pass samples the offscreen frame: make every earlier write visible. */
++        VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++                               .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
++                               .dstAccessMask = VK_ACCESS_SHADER_READ_BIT };
++        pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++                              0, 1, &mb, 0, NULL, 0, NULL);
++        vka_pl_update(cb, vk_window_fit());   /* the port's layer, uploaded only when it changed */
++        vka_record_final_pass(cb, idx, vk_window_fit(), vka_gfx() && vka_gfx()->post_aa);
++    } else {
++#endif
+     VkImageMemoryBarrier b = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+@@ -1971,16 +2114,22 @@ static void vk_present_window(void)
+     };
+     pvkCmdBlitImage(cb, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL,
+                     s_vk.sc_images[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+-                    1, &blit, VK_FILTER_LINEAR);
++                    1, &blit, VK_PRESENT_FILTER);
+     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+     b.dstAccessMask = 0;
+     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+     b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+     pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                           0, 0, NULL, 0, NULL, 1, &b);
++#if defined(__ANDROID__)
++    }
++#endif
+     if (pvkEndCommandBuffer(cb) != VK_SUCCESS) { VK_LOG("vkEndCommandBuffer failed\n"); return; }
+ 
+     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
++#if defined(__ANDROID__)
++    if (vka_pass) wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
++#endif
+     VkSubmitInfo si = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .waitSemaphoreCount = 1, .pWaitSemaphores = &s_vk.sem_acquire,
+@@ -2002,6 +2151,9 @@ static void vk_present_window(void)
+     r = vk_queue_present(&pi);
+     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) vk_swapchain_lost();
+     else if (r != VK_SUCCESS) VK_LOG("vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
++#if defined(__ANDROID__)
++    vka_report(1, (double)(vka_now_ns() - vka_t0) / 1e6);
++#endif
+ }
+ 
+ static void vk_dump_ppm(const unsigned char* rgba)
+@@ -2048,6 +2200,9 @@ static void vk_present_complete_locked(void)
+     pvkWaitForFences(s_vk.device, 1, &s_vk.present_fence, VK_TRUE, UINT64_MAX);
+     __atomic_store_n(&s_vk.present_inflight, 0, __ATOMIC_RELEASE);
+ 
++#if defined(__ANDROID__)
++    if (!s_vk.readback_on) { s_vk.presented++; vk_present_window(); return; }
++#endif
+     vk_invalidate(&s_vk.readback);
+     const unsigned char* px = (const unsigned char*)s_vk.readback.ptr;
+     size_t c = ((size_t)(s_vk.height / 2) * s_vk.width + s_vk.width / 2) * 4;
+@@ -2080,6 +2235,10 @@ static void vk_present_record_end(VkCommandBuffer cb)
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+         .imageExtent = { s_vk.width, s_vk.height, 1 },
+     };
++#if defined(__ANDROID__)
++    /* ~3.7 MB of GPU->CPU traffic per frame: only when a diagnostic asks for it. */
++    if (s_vk.readback_on)
++#endif
+     pvkCmdCopyImageToBuffer(cb, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL,
+                             s_vk.readback.buf, 1, &region);
+     VkBufferMemoryBarrier host = {
+@@ -2145,6 +2304,7 @@ typedef struct vk_eng_obj {
+     u32      surface, remap, rsx_fmt;/* VIEW: what it is a view of          */
+     u8       cube;                   /* TEXTURE: six layers, a CUBE view    */
+     u8       snapshot;               /* COLOR: a feedback copy, never a target */
++    u8       bc_soft;                /* TEXTURE: BC held as RGBA8, decoded per upload (1 BC1/BC3, 2 BC2) */
+     u32      mips;                   /* TEXTURE: levels the image was created with */
+ } vk_eng_obj;
+ 
+@@ -2620,11 +2780,21 @@ static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
+ {
+     (void)user;
+     u32 bpp;
+-    const VkFormat vf = vk_eng_format(fmt, &bpp);
++    VkFormat vf = vk_eng_format(fmt, &bpp);
+     const int bc = (fmt == RSX_BE_FMT_BC1 || fmt == RSX_BE_FMT_BC2 || fmt == RSX_BE_FMT_BC3);
++#if defined(__ANDROID__)
++    /* No BC support (Qualcomm's own Adreno driver): the image is RGBA8 and each
++     * upload is decoded on the CPU (vk_eng_texture_upload). Texture data
++     * conversion only; Turnip exposes BC and takes the direct path. */
++    const int bc_soft = bc && !s_vk.bc_ok && vf != VK_FORMAT_UNDEFINED;
++    if (bc_soft) vf = VK_FORMAT_R8G8B8A8_UNORM;
++    if (vf == VK_FORMAT_UNDEFINED || !w || !h || w > vk_max_dim() || h > vk_max_dim())
++        return 0;
++#else
+     if (vf == VK_FORMAT_UNDEFINED || !w || !h || w > vk_max_dim() || h > vk_max_dim() ||
+         (bc && !s_vk.bc_ok))
+         return 0;
++#endif
+     const int cube = (faces == 6);
+     if ((faces != 1 && !cube) || (cube && w != h)) return 0;   /* cube faces are square */
+     if (!mips) mips = 1;
+@@ -2652,6 +2822,9 @@ static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
+         goto fail;
+     o->kind = VK_ENG_TEXTURE; o->fmt = vf; o->w = w; o->h = h; o->cube = (u8)cube; o->mips = mips;
+     o->bpp = bc ? 0 : bpp; o->block = bc ? bpp : 0;
++#if defined(__ANDROID__)
++    o->bc_soft = bc_soft ? (u8)(fmt == RSX_BE_FMT_BC2 ? 2 : 1) : 0;
++#endif
+     /* UNDEFINED -> GENERAL for every level and face before the uploads arrive. */
+     if (vk_begin()) goto fail;
+     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
+@@ -2670,6 +2843,16 @@ static void vk_eng_texture_upload(void* user, u32 texture, u32 face, u32 mip, u3
+     vk_eng_obj* o = vk_eng_get(texture, VK_ENG_TEXTURE);
+     if (!o || !src || !row_bytes || !rows || face >= (o->cube ? 6u : 1u) || mip >= o->mips) return;
+     /* A BC row is a row of 4x4 blocks; the engine's `rows` already counts them. */
++#if defined(__ANDROID__)
++    if (o->bc_soft) {
++        u8* rgba = (u8*)calloc((size_t)w * h, 4u);
++        if (!rgba) return;
++        vka_bc_decode(o->block, o->bc_soft == 2, (const u8*)src, row_bytes, rows, w, h, rgba);
++        vk_eng_upload_rows(o->im.img, face, mip, w, h, (size_t)w * 4u, h, rgba, w * 4u);
++        free(rgba);
++        return;
++    }
++#endif
+     const size_t tight = o->block ? (size_t)((w + 3u) / 4u) * o->block : (size_t)w * o->bpp;
+     vk_eng_upload_rows(o->im.img, face, mip, w, h, tight, rows, src, row_bytes);
+ }
+@@ -3331,7 +3514,7 @@ static VkPipeline vk_eng_variant(vk_eng_pipe* P, u32 topo_idx)
+         .pViewportState = &vps, .pRasterizationState = &ras, .pMultisampleState = &ms,
+         .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy,
+         .layout = layout, .renderPass = rp, .subpass = 0 };
+-    if (pvkCreateGraphicsPipelines(s_vk.device, VK_NULL_HANDLE, 1, &gci, NULL,
++    if (pvkCreateGraphicsPipelines(s_vk.device, VK_PCACHE, 1, &gci, NULL,
+                                    &P->variant[topo_idx]) != VK_SUCCESS) {
+         VK_LOG("engine: vkCreateGraphicsPipelines failed\n");
+         P->variant[topo_idx] = VK_NULL_HANDLE;
+@@ -3509,6 +3692,9 @@ static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
+         .minLod = min_lod, .maxLod = max_lod,
+         .borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK };
+     VkSampler smp;
++#if defined(__ANDROID__)
++    vka_sampler_tune(&sci);              /* texture filtering setting */
++#endif
+     if (pvkCreateSampler(s_vk.device, &sci, NULL, &smp) != VK_SUCCESS) return s_vk.sampler;
+     s_esamp[s_esamp_count].key = key;
+     s_esamp[s_esamp_count++].s = smp;
+@@ -3965,11 +4151,16 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+     if (s_vk.windowed) {
+         if (vk_load_wsi_instance_functions()) {
+             vk_window_drop("the driver has no surface functions");
+-        } else if (!SDL_Vulkan_CreateSurface(s_vk.window, s_vk.instance, &s_vk.surface)) {
++        }
++#if defined(__ANDROID__)
++        else if (vka_surface_create()) vk_window_drop("vkCreateAndroidSurfaceKHR failed");
++#else
++        else if (!SDL_Vulkan_CreateSurface(s_vk.window, s_vk.instance, &s_vk.surface)) {
+             char why[256];
+             snprintf(why, sizeof why, "SDL_Vulkan_CreateSurface failed: %s", SDL_GetError());
+             vk_window_drop(why);
+         }
++#endif
+     }
+     if (vk_pick_device()) {
+         if (!s_vk.windowed) return -1;
+@@ -4004,6 +4195,17 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+      * have their own); without it every target takes target A's. */
+     want.independentBlend = have.independentBlend;
+     s_vk.indep_blend_ok = have.independentBlend ? 1 : 0;
++#if defined(__ANDROID__)
++    want.samplerAnisotropy = have.samplerAnisotropy;   /* texture filtering setting */
++    s_vka_aniso_ok = have.samplerAnisotropy ? 1 : 0;
++    { VkPhysicalDeviceProperties pp; pvkGetPhysicalDeviceProperties(s_vk.phys, &pp);
++      s_vka_aniso_max = pp.limits.maxSamplerAnisotropy > 1.0f ? pp.limits.maxSamplerAnisotropy : 1.0f;
++      VK_LOG("device %s, driver 0x%08x: BC %s, anisotropy %s (%.0fx), depth bounds %s, depth clamp %s\n",
++             pp.deviceName, pp.driverVersion,
++             have.textureCompressionBC ? "yes" : "no (CPU decode to RGBA8)",
++             have.samplerAnisotropy ? "yes" : "no", s_vka_aniso_max,
++             have.depthBounds ? "yes" : "no", have.depthClamp ? "yes" : "no"); }
++#endif
+     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                                .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
+                                .enabledExtensionCount = s_vk.windowed ? 1u : 0u,
+@@ -4014,6 +4216,10 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+     if (s_vk.windowed && vk_load_wsi_device_functions())
+         vk_window_drop("the driver has no swapchain functions");
+     pvkGetDeviceQueue(s_vk.device, s_vk.queue_family, 0, &s_vk.queue);
++#if defined(__ANDROID__)
++    vka_pcache_create();                 /* before any pipeline is built */
++    s_vk.readback_on = s_vk.dump_path != NULL || vk_env_on("PS3RECOMP_VK_READBACK");
++#endif
+ 
+     VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                     .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+@@ -4036,6 +4242,7 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+     if (vk_pick_depth_format()) return -1;
+     if (vk_create_image(&s_vk.color, VK_FORMAT_R8G8B8A8_UNORM, s_vk.width, s_vk.height,
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                        VK_IMAGE_USAGE_SAMPLED_BIT |    /* read by the Android final pass */
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) return -1;
+     if (vk_create_image(&s_vk.depth, s_vk.depth_format, s_vk.width, s_vk.height,
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+@@ -4067,9 +4274,16 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+ 
+     if (s_vk.windowed) {
+         VkSemaphoreCreateInfo semi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
++#if defined(__ANDROID__)
++        if (vka_fxaa_init()) VK_LOG("final pass unavailable: FXAA off, plain blit\n");
++#endif
+         if (pvkCreateSemaphore(s_vk.device, &semi, NULL, &s_vk.sem_acquire) != VK_SUCCESS ||
+             vk_create_swapchain())
+             vk_window_drop("the swapchain could not be created");
++#if defined(__ANDROID__)
++        else if (g_jsx_host && g_jsx_host->report_status)
++            g_jsx_host->report_status(JSX_STATUS_RENDERER_UP, "Vulkan device and swapchain ready");
++#endif
+     }
+     return 0;
+ }
+@@ -4108,6 +4322,9 @@ void rsx_vulkan_backend_shutdown(void)
+     if (rsx_get_backend() == &s_vulkan_backend) rsx_set_backend(NULL);
+     if (s_vk.eng_active) { rsx_draw_engine_shutdown(); s_vk.eng_active = 0; }
+     rsx_draw_engine_set_backend(NULL);
++#if defined(__ANDROID__)
++    if (s_vk.device) { vk_device_idle(); vka_fxaa_shutdown(); vka_pcache_destroy(); }
++#else
+     if (s_vk.windowed && s_vk.swapchain && s_vk.presented && s_vk.hold_seconds > 0.0) {
+         VK_LOG("holding the last frame on screen for %.1f s "
+                "(Esc or closing the window ends it early)\n", s_vk.hold_seconds);
+@@ -4117,6 +4334,7 @@ void rsx_vulkan_backend_shutdown(void)
+             vk_present_window();         /* FIFO: paced by the display */
+         }
+     }
++#endif
+     if (s_vk.windowed || s_vk.window) vk_window_drop(NULL);
+     if (s_vk.device) {
+         vk_device_idle();
+@@ -4156,6 +4374,13 @@ void rsx_vulkan_backend_shutdown(void)
+ 
+ int rsx_vulkan_backend_pump_messages(void)
+ {
++#if defined(__ANDROID__)
++    /* No event loop here: input arrives through cellPad's host bridge. The gate
++     * blocks while the activity is in the background; non-zero asks to finish. */
++    if (s_vka_close_requested) return -1;    /* "Exit Game" (rsx_d3d12_request_close) */
++    if (g_jsx_host && g_jsx_host->frame_gate && g_jsx_host->frame_gate()) return -1;
++    return 0;
++#else
+     if (!s_vk.windowed) return 0;
+     int quit = 0;
+     SDL_Event e;
+@@ -4177,6 +4402,7 @@ int rsx_vulkan_backend_pump_messages(void)
+         }
+     }
+     return quit ? -1 : 0;
++#endif
+ }
+ 
+ void rsx_vulkan_backend_present(void)
+diff --git a/runtime/memory/vm.h b/runtime/memory/vm.h
+index 5989c97..d7b7497 100644
+--- a/runtime/memory/vm.h
++++ b/runtime/memory/vm.h
+@@ -341,7 +341,14 @@ static inline int32_t vm_protect(uint32_t addr, uint32_t size, int read, int wri
+     int prot = PROT_NONE;
+     if (read)  prot |= PROT_READ;
+     if (write) prot |= PROT_WRITE;
++#if !defined(__ANDROID__)
+     if (exec)  prot |= PROT_EXEC;
++#else
++    /* Android build: guest code is never executed by the host -- every PPU and SPU
++     * function was recompiled ahead of time into the module -- so guest pages are
++     * never mapped executable, whatever the title asks for (no JIT, no W+X). */
++    (void)exec;
++#endif
+ 
+     if (vm__mprotect_pages(addr, size, prot) != 0)
+         return CELL_EFAULT;
+diff --git a/runtime/platform/win32_compat.c b/runtime/platform/win32_compat.c
+index 11a7480..c8a0efa 100644
+--- a/runtime/platform/win32_compat.c
++++ b/runtime/platform/win32_compat.c
+@@ -457,7 +457,12 @@ static void apply_affinity(pthread_t pt, DWORD_PTR mask)
+     cpu_set_t set; CPU_ZERO(&set);
+     for (unsigned i = 0; i < 8 * sizeof mask && i < CPU_SETSIZE; i++)
+         if (mask & ((DWORD_PTR)1 << i)) CPU_SET(i, &set);
++#  if defined(__ANDROID__)
++    /* bionic: no pthread_setaffinity_np; sched_setaffinity on the thread's kernel id. */
++    sched_setaffinity(pthread_gettid_np(pt), sizeof set, &set);
++#  else
+     pthread_setaffinity_np(pt, sizeof set, &set);
++#  endif
+ #else
+     /* Apple Silicon has no thread affinity; QoS (above) is the lever there. */
+     (void)pt; (void)mask;
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index a5d5df1..5f194b2 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2477,6 +2477,11 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
+  * branch, 0 on an unknown opcode (caller falls through to BRANCH-TO-0). */
+ static int spu_smc_microstep(spu_context* ctx)
+ {
++#if defined(PS3RECOMP_NO_SPU_INTERP)
++    /* Android build: no instruction-by-instruction execution of local-store bytes. */
++    { extern void jsx_aot_missing(const char*, int, uint32_t, const char*) __attribute__((noreturn));
++      jsx_aot_missing("SPU", ctx->image_id, ctx->pc & SPU_LS_MASK, "runtime-generated stub (microstep)"); }
++#endif
+     uint32_t pc = ctx->pc & SPU_LS_MASK & ~3u;
+     /* Straight runs of quadword loads and stores (lqa/stqa/lqd/stqd) go through
+      * a tight loop: no decode chain, no per-access probe. The WWS handler's
+diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
+index e5be07d..6dca910 100644
+--- a/runtime/syscalls/lv2_register.c
++++ b/runtime/syscalls/lv2_register.c
+@@ -1148,7 +1148,24 @@ static int64_t sys_spu_thread_group_start_handler(ppu_context* ctx)
+                 }
+             }
+         }
++#if defined(PS3RECOMP_NO_SPU_INTERP)
++        if (!fb && t->img_ea) {
++            /* Android build: an SPU thread image with no lifted body is not interpreted.
++             * It completes at once as before (the HLE behaviour for unneeded workers),
++             * and the run says so loudly, once per image, for the compatibility report. */
++            static uint32_t warned[64]; static int nw;
++            int seen = 0;
++            for (int k = 0; k < nw; k++) if (warned[k] == t->img_ea) seen = 1;
++            if (!seen && nw < 64) {
++                warned[nw++] = t->img_ea;
++                fprintf(stderr, "[aot] WARN SPU thread image @0x%08X has no lifted body: completed without running "
++                        "(no interpreter in this build)\n", t->img_ea);
++            }
++        }
++        if (0) {
++#else
+         if (!fb && getenv("RD_SPU_INTERP") && t->img_ea) {
++#endif
+             /* No lifted fallback: interpret the image instead of instant-
+              * completing. Additive + env-gated so it can't destabilize titles
+              * that rely on a registered fallback. */

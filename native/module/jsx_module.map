@@ -1,0 +1,8 @@
+/* The game module exports its two entry points and nothing else. */
+{
+  global:
+    jsx_module_main;
+    jsx_module_info;
+  local:
+    *;
+};
